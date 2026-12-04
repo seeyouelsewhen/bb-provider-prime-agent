@@ -250,4 +250,5 @@ To update a source install: `git pull && bb plugin build . && bb plugin reload p
 ## License
 
 [MIT](LICENSE). Third-party code is listed in [NOTICE](NOTICE). "Prime", "Prime Agent" and "Prime Intellect" are names
-of Prime Intellect, used here only to say which software this plugin works with. The icon is an original drawing.
+of Prime Intellect, used here only to say which software this plugin works with. The icon is the Prime Intellect symbol, used only to
+identify the agent this plugin connects to.

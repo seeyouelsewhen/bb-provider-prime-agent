@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.5] - 2026-12-04
+
+- Uses the Prime Agent symbol as its icon.
+
 ## [0.2.4] - 2026-12-04
 
 - A new icon of its own, so the plugin is easy to tell apart in the marketplace and the Plugins page.

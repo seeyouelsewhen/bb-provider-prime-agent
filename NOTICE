@@ -28,7 +28,9 @@ Third-party material
    - src/native-roots.ts mirrors where Prime Agent loads skills and prompt templates from.
    - Prime Agent is not bundled, and the plugin does not change it.
 
-3. Names. "Prime", "Prime Agent" and "Prime Intellect" belong to Prime Intellect Ltd. They name the software this plugin works
-   with. icons/prime-agent.svg is an original drawing (a prime mark and a cursor in a rounded square) and is covered by the MIT license.
+3. Names and symbol. "Prime", "Prime Agent" and "Prime Intellect" belong to Prime Intellect Ltd. They name the software this
+   plugin works with. icons/prime-agent.svg is the Prime Intellect symbol. It is used only to identify the agent this
+   plugin connects to. It is not covered by this plugin's MIT license. This plugin is unofficial and is not made or
+   endorsed by Prime Intellect.
 
 Dependencies are installed from npm and keep their own licenses (see package-lock.json).
