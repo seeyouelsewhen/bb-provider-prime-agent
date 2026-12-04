@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,19 @@ import { ClaimStore } from "../src/bridge/session-state.js";
 import { createPrimeLogic } from "../src/bridge/bridge.js";
 import { BridgeShim } from "../src/bridge/shim.js";
 import { LOGIC_CONTRACT, type LogicFactory } from "../src/bridge/logic-contract.js";
+
+/** What the kernel's `bb` module does: one request on the session's socket. */
+const kernel = (id: string, method: string, params: object = {}): Promise<{ result?: unknown; error?: string }> =>
+  new Promise((resolve, reject) => {
+    const entry = registry.get(id);
+    if (!entry) return reject(new Error("no registry entry"));
+    const socket = createConnection(entry.socket);
+    let data = "";
+    socket.on("data", (chunk) => (data += chunk));
+    socket.on("end", () => resolve(JSON.parse(data)));
+    socket.on("error", reject);
+    socket.write(JSON.stringify({ method, params }) + "\n");
+  });
 
 const registry = vi.hoisted(() => new Map<string, { socket: string; threadId: string }>());
 vi.mock("../src/bb-session-registry.js", () => ({
@@ -700,14 +713,11 @@ describe("bridge conformance", () => {
     });
   });
 
-  it("a cell that calls a skill declaring a row kind opens as that native row, from the SKILL.md the daemon names", async () => {
+  it("skill calls the kernel reports become their own rows in the cell's turn, from the SKILL.md the daemon names, and a cell with nothing else to show is hidden", async () => {
+    const path = new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url).pathname;
     fake.skillRows = [
-      {
-        name: "skill:fixture-search",
-        source: "skill",
-        description: "fixture",
-        sourceInfo: { path: new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url).pathname },
-      },
+      { name: "skill:fixture-search", source: "skill", sourceInfo: { path, source: "user" } },
+      { name: "skill:own-builtin", source: "skill", sourceInfo: { path, source: "builtin" } },
     ];
     await bridge.request("thread/start", start("thr_skill"));
     await bridge.request("turn/start", turn("thr_skill", "creq_aaaaaaaaas", "go"));
@@ -717,12 +727,54 @@ describe("bridge conformance", () => {
         type: "tool_execution_start",
         toolCallId: "call-s",
         toolName: "python_repl",
-        args: { code: 'r = await fixture_search.run(query="Astro release")' },
+        args: { code: "await asyncio.gather(fixture_search.search('a'), fixture_search.search('b'))" },
       }),
     );
-    await bridge.settled((d) => d.kind === "item.open" && d.item.type === "webSearch");
-    const opened = deltas(bridge.outbound).find((d) => d.kind === "item.open" && d.item.type === "webSearch");
-    expect(opened).toMatchObject({ item: { type: "webSearch", queries: ["Astro release"] } });
+    await bridge.settled((d) => d.kind === "item.open" && "key" in d && d.key.providerItemId === "call-s");
+    // Prime's own skills are not instrumented; the user's are, named by module.
+    expect(await kernel(SESSION, "skills")).toEqual({ result: ["fixture_search"] });
+    for (const [id, query] of [
+      ["9:1", "Astro release"],
+      ["9:2", "Bun release"],
+    ] as const)
+      await kernel(SESSION, "skill_call", {
+        id,
+        phase: "start",
+        skill: "fixture_search",
+        fn: "search",
+        args: { query },
+      });
+    await kernel(SESSION, "skill_call", {
+      id: "9:1",
+      phase: "end",
+      skill: "fixture_search",
+      fn: "search",
+      result: "7.4.14",
+    });
+    await kernel(SESSION, "skill_call", {
+      id: "9:2",
+      phase: "end",
+      skill: "fixture_search",
+      fn: "search",
+      error: "RuntimeError: down",
+    });
+    await bridge.settled((d) => d.kind === "item.close" && "key" in d && d.key.providerItemId === "skill:9:2");
+    const rows = deltas(bridge.outbound).filter((d) => "key" in d && String(d.key.providerItemId).startsWith("skill:"));
+    expect(rows.map((d) => [d.kind, "key" in d && d.key.providerItemId])).toEqual([
+      ["item.open", "skill:9:1"],
+      ["item.open", "skill:9:2"],
+      ["item.close", "skill:9:1"],
+      ["item.close", "skill:9:2"],
+    ]);
+    expect(rows[0]).toMatchObject({ item: { type: "webSearch", queries: ["Astro release"] } });
+    expect(rows[2]).toMatchObject({ status: "completed", resultText: "7.4.14" });
+    expect(rows[3]).toMatchObject({ status: "failed", resultText: "RuntimeError: down" });
+    fake.push(frame("act-1", 3, { type: "tool_execution_end", toolCallId: "call-s", result: { content: [] } }));
+    await bridge.settled((d) => d.kind === "item.close" && "key" in d && d.key.providerItemId === "call-s");
+    const cell = deltas(bridge.outbound).find(
+      (d) => d.kind === "item.close" && "key" in d && d.key.providerItemId === "call-s",
+    );
+    expect(cell).toMatchObject({ presentation: { suppress: true } });
   });
 
   it("thread/backgroundTask/stop on a cell task aborts the background cell and keeps the thread attached", async () => {

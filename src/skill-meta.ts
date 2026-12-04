@@ -3,7 +3,18 @@
 //     bb-row: web-search          # web-search | web-fetch | image-view | file-read
 //     bb-query-arg: query         # bb-url-arg / bb-path-arg for the other kinds
 import { open, stat } from "node:fs/promises";
-import type { SkillInfo, SkillRow } from "./cell.js";
+/** A skill Prime loaded, and what its SKILL.md frontmatter says about how bb shows a call to it (`metadata: bb-row`, `bb-*-arg`). */
+export interface SkillInfo {
+  name: string;
+  /** Bundled with Prime: its calls have rows of their own, so they are not reported as skill calls. */
+  builtin?: boolean;
+  row?: SkillRow;
+  /** The name of the argument that carries the query, url or path; the first argument when absent. */
+  queryArg?: string;
+  urlArg?: string;
+  pathArg?: string;
+}
+export type SkillRow = "web-search" | "web-fetch" | "image-view" | "file-read";
 
 const ROWS = new Set<string>(["web-search", "web-fetch", "image-view", "file-read"]);
 const unquote = (value: string): string => value.replace(/^(["'])(.*)\1$/, "$2").trim();
@@ -53,4 +64,22 @@ export async function readSkillInfo(name: string, path: string | undefined): Pro
   } catch {
     return { name };
   }
+}
+
+/** The skills among a session's `get_commands` rows (`skill:<name>`), each with what its SKILL.md declares. */
+export async function skillsOf(
+  rows: { name: string; sourceInfo?: { path?: string | undefined; source?: string | undefined } | undefined }[],
+): Promise<SkillInfo[]> {
+  return Promise.all(
+    rows.flatMap((row) =>
+      row.name.startsWith("skill:")
+        ? [
+            readSkillInfo(row.name.slice("skill:".length), row.sourceInfo?.path).then((info) => ({
+              ...info,
+              ...(row.sourceInfo?.source === "builtin" ? { builtin: true } : {}),
+            })),
+          ]
+        : [],
+    ),
+  );
 }

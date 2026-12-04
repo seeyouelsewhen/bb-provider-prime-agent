@@ -3,6 +3,8 @@
 import type { DynamicTool, ThreadDelta, ThreadEventItemPresentation } from "@get-bb/plugin-sdk/provider-bridge";
 import type { DaemonEventAdapter } from "./daemon-events.js";
 import type { PrimeEvent } from "../events.js";
+import type { SkillInfo } from "../skill-meta.js";
+import { skillOf, skillResultText, skillRowOf } from "../skill-calls.js";
 import {
   answerText,
   bbFileChange,
@@ -28,6 +30,10 @@ export interface ToolHost {
   push(task: () => ThreadDelta[]): void;
   /** Events for the thread's translator, as if the daemon had sent them. */
   emit(events: PrimeEvent[]): void;
+  /** The skills Prime loaded for this thread's session. */
+  skills(): SkillInfo[] | Promise<SkillInfo[]>;
+  /** The cell that made a skill call, so a cell with nothing else to show is hidden. */
+  skillCalled(cell: string | undefined): void;
 }
 /** `ask` puts a question to the user; it is absent where the thread is not the user's (a subagent asks its parent). */
 export const SUBAGENT_ASK_ERROR =
@@ -113,6 +119,32 @@ export function bbHandlers(
       if (output.cell !== cell) output = { cell, text: "" };
       const message = (output.text = (output.text + chunk).slice(-4000));
       host.push(() => [{ kind: "item.progress", key: { providerItemId: cell }, message, providerTurnId }]);
+    },
+    skills: async () => (await host.skills()).flatMap((s) => (s.builtin ? [] : [s.name.replace(/-/g, "_")])),
+    skillCall: async (event) => {
+      if (event.phase === "start") host.skillCalled(host.adapter.openCell);
+      const key = { providerItemId: `skill:${event.id}` },
+        turn = currentRun();
+      const { item, presentation } = skillRowOf(skillOf(await host.skills(), event.skill), event);
+      if (event.phase === "start") {
+        host.push(() => [{ kind: "item.open", key, item, presentation, ...(turn ? { providerTurnId: turn } : {}) }]);
+        return;
+      }
+      const text = skillResultText(event);
+      host.push(() => [
+        {
+          kind: "item.close",
+          key,
+          item:
+            item.type === "tool"
+              ? { ...item, ...(text === undefined ? {} : event.error ? { error: text } : { result: text }) }
+              : item,
+          status: event.error ? "failed" : "completed",
+          presentation,
+          ...(text === undefined ? {} : { resultText: text }),
+          ...(turn ? { providerTurnId: turn } : {}),
+        },
+      ]);
     },
     // An edit lands top-level in its turn's last known run: bb counts a row with nested rows as a subagent.
     diff: (path, oldText, newText) => {

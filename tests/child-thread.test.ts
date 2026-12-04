@@ -66,6 +66,19 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
           return { isCompacting: false };
         case "cancel_rlm_child":
           return { cancelled: true };
+        case "get_commands":
+          return {
+            commands: [
+              {
+                name: "skill:fixture-search",
+                sourceInfo: {
+                  path: new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url).pathname,
+                  source: "user",
+                },
+              },
+              { name: "skill:own-builtin", sourceInfo: { source: "builtin" } },
+            ],
+          };
         default:
           return null;
       }
@@ -606,6 +619,31 @@ describe("bb tools in a subagent", () => {
     expect(peers.size).toBe(joined - 1);
     await attachChildThread(bridge, start("thr_peer"));
     expect(peers.size).toBe(joined);
+    await releaseChildThreads(bridge);
+  });
+
+  it("a subagent's kernel reports skill calls: its skills are read once, and each call is a row in the subagent's thread", async () => {
+    const { bridge, commands, deltas } = fakeBridge("running");
+    await attachChildThread(bridge, {
+      id: 1,
+      method: "thread/start",
+      params: { threadId: "thr_sk", cwd: "/", instructionMode: "append", options, dynamicTools: [TOOL] },
+    } as never);
+    expect(await kernel(CHILD, "skills")).toEqual({ result: ["fixture_search"] });
+    expect(await kernel(CHILD, "skills")).toEqual({ result: ["fixture_search"] });
+    expect(commands.filter((c) => c.type === "get_commands")).toHaveLength(1);
+    await kernel(CHILD, "skill_call", {
+      id: "5:1",
+      phase: "start",
+      skill: "fixture_search",
+      fn: "search",
+      args: { query: "q" },
+    });
+    await kernel(CHILD, "skill_call", { id: "5:1", phase: "end", skill: "fixture_search", fn: "search", result: "r" });
+    expect(deltas.filter((d) => d.kind === "item.open" && d.item.type === "webSearch")).toHaveLength(1);
+    expect(deltas.some((d) => d.kind === "item.close" && "key" in d && d.key.providerItemId === "skill:5:1")).toBe(
+      true,
+    );
     await releaseChildThreads(bridge);
   });
 });

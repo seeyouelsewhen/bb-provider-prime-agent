@@ -54,8 +54,8 @@ export interface CellInput {
   text?: string;
   /** Image blocks in the result (rendered as `imageView` rows below the cell). */
   imageCount?: number;
-  /** The names of the skills Prime loaded for this session (`get_commands`, `skill:<name>`); their kernel module is the name with `_` for `-`. */
-  skills?: SkillInfo[];
+  /** The cell made calls to skills, each shown as its own row: a cell with nothing else to show is hidden. */
+  skillCalls?: boolean;
 }
 export type CellKind = "bash" | "edit" | "agentMessage" | "spawn" | "collect" | "ask" | "plan" | "python";
 export interface CellView {
@@ -192,136 +192,7 @@ export function askTitle(code: string): string | undefined {
   return header ?? prompt;
 }
 
-// ---- skills ----
-
-const titleCase = (name: string): string =>
-  name
-    .split(/[-_]/)
-    .filter(Boolean)
-    .map((w) => w[0]!.toUpperCase() + w.slice(1))
-    .join(" ");
-
-/** A skill Prime loaded, and what its SKILL.md frontmatter says about how bb should show a call to it (`metadata: bb-row`, `bb-*-arg`). */
-export interface SkillInfo {
-  name: string;
-  row?: SkillRow;
-  /** The name of the argument that carries the query, url or path; the first argument when absent. */
-  queryArg?: string;
-  urlArg?: string;
-  pathArg?: string;
-}
-export type SkillRow = "web-search" | "web-fetch" | "image-view" | "file-read";
-
-interface CallArgs {
-  positional: string[];
-  named: Map<string, string>;
-}
-/** The arguments of the call whose `(` is at `open`: their source text, positional and by name. */
-function callArgs(code: string, masked: string, open: number): CallArgs {
-  const parts: string[] = [];
-  let depth = 0,
-    start = open;
-  for (let i = open; i < masked.length; i++) {
-    const ch = masked[i]!;
-    if (ch === "(" || ch === "[" || ch === "{") depth++;
-    else if (ch === ")" || ch === "]" || ch === "}") {
-      if (depth === 0) {
-        parts.push(code.slice(start, i));
-        break;
-      }
-      depth--;
-    } else if (ch === "," && depth === 0) {
-      parts.push(code.slice(start, i));
-      start = i + 1;
-    }
-  }
-  const args: CallArgs = { positional: [], named: new Map() };
-  for (const part of parts) {
-    const text = part.trim();
-    if (!text) continue;
-    const named = /^(\w+)\s*=(?!=)\s*([\s\S]*)$/.exec(text);
-    if (named) args.named.set(named[1]!, named[2]!.trim());
-    else args.positional.push(text);
-  }
-  return args;
-}
-/** A string literal's text, or the expression as written. */
-function argValue(text: string): string {
-  const literal = /^[rRbBuUfF]?(?:"""([\s\S]*)"""|'''([\s\S]*)'''|"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')$/.exec(
-    text,
-  );
-  return (literal?.[1] ?? literal?.[2] ?? literal?.[3] ?? literal?.[4] ?? text).trim();
-}
-
-/** The skill a cell calls first (`<module>(...)` or `<module>.<fn>(...)`, awaited or not), by the session's own skill list, with its arguments. */
-export function skillCall(
-  code: string,
-  skills: SkillInfo[] | undefined,
-): { skill: SkillInfo; title: string; argument?: string; args: CallArgs } | undefined {
-  if (!skills?.length) return undefined;
-  const modules = new Map(skills.map((skill) => [skill.name.replace(/-/g, "_"), skill]));
-  const masked = maskStringLiterals(code);
-  for (const m of masked.matchAll(/(?:^|[^\w.])(\w+)(?:\.\w+)*\s*\(/gm)) {
-    const skill = modules.get(m[1]!);
-    if (!skill) continue;
-    const args = callArgs(code, masked, m.index! + m[0].length);
-    const first = args.positional[0] ?? [...args.named.values()][0];
-    return { skill, title: titleCase(skill.name), args, ...(first ? { argument: argValue(first) } : {}) };
-  }
-  return undefined;
-}
-
-/** The value of the argument a skill names for its row (by keyword, else the first positional), as text. */
-function rowArgument(call: NonNullable<ReturnType<typeof skillCall>>, name: string | undefined): string | undefined {
-  const text = (name ? call.args.named.get(name) : undefined) ?? call.args.positional[0];
-  return text ? argValue(text) : undefined;
-}
-
-/** What bb's own helpers give these item kinds (the SDK's runtime is not importable here: this file is also in the app bundle). */
-const nativePresentation = (
-  pending: string,
-  completed: string,
-  glyph: string,
-  text: string,
-): ThreadEventItemPresentation => ({ label: { pending, completed }, icon: { glyph }, title: title([text]) });
-const webSearchPresentation = (query: string) =>
-  nativePresentation("Searching the web", "Searched the web", "Globe", query);
-const webFetchPresentation = (url: string) => nativePresentation("Fetching page", "Fetched page", "Browser", url);
-const fileReadPresentation = (path: string) =>
-  nativePresentation("Reading file", "Read file", "FileText", path.split(/[\\/]/).pop() ?? path);
-const imageViewPresentation = (path: string): ThreadEventItemPresentation => ({
-  label: { pending: "Viewing image", completed: "Viewed image" },
-  icon: { glyph: "Image" },
-  title: path.split(/[\\/]/).pop() ?? path,
-});
-
-/** The native bb item for a call to a skill that declares a row kind; `undefined` when it declares none or its argument is not in the call. */
-export function skillRow(
-  call: NonNullable<ReturnType<typeof skillCall>>,
-): { item: DeltaItemShape; presentation: ThreadEventItemPresentation } | undefined {
-  const { skill } = call;
-  if (skill.row === "web-search") {
-    const query = rowArgument(call, skill.queryArg);
-    return query
-      ? { item: { type: "webSearch", queries: [query] }, presentation: webSearchPresentation(query) }
-      : undefined;
-  }
-  if (skill.row === "web-fetch") {
-    const url = rowArgument(call, skill.urlArg);
-    return url
-      ? { item: { type: "webFetch", url, pattern: null }, presentation: webFetchPresentation(url) }
-      : undefined;
-  }
-  if (skill.row === "file-read") {
-    const path = rowArgument(call, skill.pathArg);
-    return path ? { item: { type: "fileRead", path }, presentation: fileReadPresentation(path) } : undefined;
-  }
-  if (skill.row === "image-view") {
-    const path = rowArgument(call, skill.pathArg);
-    return path ? { item: { type: "imageView", path }, presentation: imageViewPresentation(path) } : undefined;
-  }
-  return undefined;
-}
+// ---- results ----
 
 /** Valid JSON text laid out with indentation; the tokens, numbers included, are copied as they are. */
 function indentJson(source: string): string {
@@ -744,13 +615,6 @@ export function cellView(input: CellInput): CellView {
     settled && onlyRecord(input.code)
       ? recordView(settled, input.code, [d.result, d.stdout, input.text].filter(Boolean).join("\n"))
       : undefined;
-  const skill =
-    kind === "python" && !failed && !record && !waiting && !onlyAttach(input.code)
-      ? skillCall(input.code, input.skills)
-      : undefined;
-  const native = skill ? skillRow(skill) : undefined;
-  if (native) return { kind, item: native.item, presentation: native.presentation, output };
-  if (skill && output) (item as { result?: string }).result = prettyResult(output);
   const presentation: ThreadEventItemPresentation = {
     label: failed
       ? label(pending, "Failed")
@@ -760,9 +624,7 @@ export function cellView(input: CellInput): CellView {
           ? label("Waiting", "Waited")
           : spawned && spawned.calls > 1
             ? label("Starting subagents", `Started ${spawned.calls} subagents`)
-            : skill
-              ? label(skill.title, skill.title)
-              : label(pending, completed),
+            : label(pending, completed),
     ...(sent.some((m) => !m.delivered)
       ? {
           badge: {
@@ -773,23 +635,20 @@ export function cellView(input: CellInput): CellView {
           },
         }
       : {}),
-    icon: { glyph: waiting ? "Clock" : skill ? "Wrench" : glyph },
-    ...(skill
-      ? skill.argument
-        ? { title: title([`\u00b7 ${skill.argument}`]) }
-        : {}
-      : waiting
-        ? { tint: MUTED }
-        : spawned && spawned.calls > 1
-          ? {
-              title: `\u00b7 ${spawned.names.slice(0, 3).join(", ")}${spawned.names.length > 3 ? ` +${spawned.names.length - 3}` : ""}`,
-            }
-          : (specific ?? summary)
-            ? { title: specific ?? summary }
-            : {}),
+    icon: { glyph: waiting ? "Clock" : glyph },
+    ...(waiting
+      ? { tint: MUTED }
+      : spawned && spawned.calls > 1
+        ? {
+            title: `\u00b7 ${spawned.names.slice(0, 3).join(", ")}${spawned.names.length > 3 ? ` +${spawned.names.length - 3}` : ""}`,
+          }
+        : (specific ?? summary)
+          ? { title: specific ?? summary }
+          : {}),
     ...(waited !== undefined && waited < WAIT_SHOWN_MS ? { suppress: true } : {}),
     ...(spawned && spawned.calls === 1 ? { suppress: true } : {}),
     ...(!failed && input.details && onlyAttach(input.code) ? { suppress: true } : {}),
+    ...(!failed && input.skillCalls && (!output || output === "no output") ? { suppress: true } : {}),
     ...(error === undefined
       ? sent.length
         ? { detail: `${SENT_PREFIX}${JSON.stringify(sent)}` }

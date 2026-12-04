@@ -51,7 +51,7 @@ import type { PrimeEvent } from "../events.js";
 import { bbSocketPath, createInteractionRequester, dropReportedDiffs, serveBb, type BbResult } from "./bb-socket.js";
 import { registerBbSession } from "../bb-session-registry.js";
 import { bbHandlers, type ToolHost } from "./bb-handlers.js";
-import { readSkillInfo } from "../skill-meta.js";
+import { skillsOf } from "../skill-meta.js";
 import { readPrimeSettings } from "../prime-settings.js";
 import { primeUsage } from "../usage.js";
 import { recentHistory } from "./recent-history.js";
@@ -1188,6 +1188,8 @@ export class PrimeBridge {
       },
       push: (task) => this.enqueue(s, task),
       emit: (events) => this.emit(s, s, events),
+      skills: () => s.translator.skills,
+      skillCalled: (cell) => s.translator.noteSkillCall(cell),
     };
     s.tools = serveBb(
       s.registry.socket,
@@ -1247,11 +1249,7 @@ export class PrimeBridge {
     const rows = await this.commandRows(s.activeId);
     const commands = commandsOf(rows);
     // A skill says in its frontmatter how a call to it is shown; the file is read once per attach.
-    s.translator.skills = await Promise.all(
-      rows.flatMap((c) =>
-        c.name.startsWith("skill:") ? [readSkillInfo(c.name.slice("skill:".length), c.sourceInfo?.path)] : [],
-      ),
-    );
+    s.translator.skills = await skillsOf(rows);
     this.deltas(s.claim.bbThreadId, [
       { kind: "extension.state", extensionKind: "bb/provider-commands", payload: { commands } },
     ]);

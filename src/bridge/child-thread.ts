@@ -16,7 +16,8 @@ import { DaemonClient, DaemonError, log } from "./daemon-client.js";
 import { promptParts } from "./prompt-parts.js";
 import { stopBackgroundTask } from "./background-task.js";
 import { DaemonEventAdapter, stateIsIdle } from "./daemon-events.js";
-import { attachInfo, childList } from "../daemon-schemas.js";
+import { attachInfo, childList, commandList } from "../daemon-schemas.js";
+import { skillsOf, type SkillInfo } from "../skill-meta.js";
 import { PrimeEventTranslator } from "../delta-translation.js";
 import type { PrimeEvent } from "../events.js";
 
@@ -101,6 +102,7 @@ interface ChildThread {
   /** A turn opened for a sent message whose agent_start has not arrived yet. */
   pendingRun?: string;
   tools?: ChildTools;
+  skillsRead?: Promise<SkillInfo[]>;
   edits: Map<string, number>;
   bbCalls: number;
   unsubscribe(): void;
@@ -569,6 +571,8 @@ function toolHost(bridge: BridgeInternals, c: ChildThread): ToolHost {
     },
     push: (task) => bridge.deltas(c.thread, task()),
     emit: (events) => emit(bridge, c, events),
+    skills: () => childSkills(bridge, c),
+    skillCalled: (cell) => c.translator.noteSkillCall(cell),
   };
 }
 
@@ -629,6 +633,8 @@ function serveChildTools(bridge: BridgeInternals, c: ChildThread, tools: Dynamic
     notify: (x) => t.handlers.notify(x),
     stream: (x) => t.handlers.stream(x),
     diff: (p, o, n) => t.handlers.diff(p, o, n),
+    skills: () => t.handlers.skills(),
+    skillCall: (e) => t.handlers.skillCall(e),
   };
   t.server = serveBb(bbSocketPath(c.thread), proxy, bind);
   t.server.on("close", registerBbSession(c.sessionId, { socket: bbSocketPath(c.thread), threadId: c.thread }));
@@ -640,4 +646,16 @@ export function drivenChildrenBusy(parentSessionId: string): boolean {
   return [...threads.values()].some(
     (c) => c.driven && c.parent === parentSessionId && (c.adapter.activeRun || c.pendingRun || c.bbCalls),
   );
+}
+
+/** The subagent's skills, read once when its kernel first reports a call (its session has the same skills as any other). */
+async function childSkills(bridge: BridgeInternals, c: ChildThread): Promise<SkillInfo[]> {
+  if (!c.skillsRead) {
+    c.skillsRead = bridge.daemon
+      .request({ type: "get_commands", activeSessionId: c.activeId })
+      .then((reply) => skillsOf(commandList.parse(reply).commands))
+      .catch(() => [])
+      .then((skills) => (c.translator.skills = skills));
+  }
+  return c.skillsRead;
 }

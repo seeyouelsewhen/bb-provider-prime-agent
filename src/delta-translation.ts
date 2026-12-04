@@ -13,7 +13,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mimeTypeFromExtension } from "@get-bb/plugin-sdk/provider-bridge";
 import type { PrimeEvent, TokenUsage, FileDiff, ToolImage, AutoCompact } from "./events.js";
-import { cellView, type SkillInfo } from "./cell.js";
+import { cellView } from "./cell.js";
+import type { SkillInfo } from "./skill-meta.js";
 type DelegationShape = Extract<DeltaItemShape, { type: "delegation" }>;
 const COMPACTION_REASONS: Record<string, string> = {
   threshold: "Auto-compacting",
@@ -138,8 +139,13 @@ const plumbingTool = (name: string): { presentation: ThreadEventItemPresentation
 const compactCount = (n: number): string => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
 export class PrimeEventTranslator {
-  /** The skills Prime loaded for the session; a cell that calls one is shown as that skill. */
+  /** The skills Prime loaded for the session: how a reported call to one of them is shown. */
   skills: SkillInfo[] = [];
+  /** The cells that made skill calls (each has its own rows). */
+  private readonly skillCells = new Set<string>();
+  noteSkillCall(cell: string | undefined): void {
+    if (cell) this.skillCells.add(cell);
+  }
   private runs = new Set<string>();
   private items = new Map<string, { run: string; id: string; item: DeltaItemShape; code?: string }>();
   private delegations = new Map<string, DelegationShape>();
@@ -337,9 +343,7 @@ export class PrimeEventTranslator {
     if (event.type === "tool.open") {
       if (prior) return [];
       const cell =
-        event.name === "python_repl"
-          ? cellView({ code: cellCode(event.args), status: "running", skills: this.skills })
-          : undefined;
+        event.name === "python_repl" ? cellView({ code: cellCode(event.args), status: "running" }) : undefined;
       const item: DeltaItemShape = cell?.item ?? { type: "tool", tool: event.name, args: event.args };
       this.items.set(mapKey, { run: providerTurnId, id, item, code: cellCode(event.args) });
       return [
@@ -390,7 +394,7 @@ export class PrimeEventTranslator {
     if (event.name === "python_repl") {
       const cell = cellView({
         code,
-        skills: this.skills,
+        skillCalls: this.skillCells.delete(event.callId),
         status: event.status,
         details: event.details,
         text: event.result,

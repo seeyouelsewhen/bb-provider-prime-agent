@@ -8,6 +8,8 @@
 - **Newer Prime Agent:** works. Each thread shows one short notice that the version is newer than the tested one.
 - **A feature Prime no longer offers** turns off instead of breaking the thread.
 - **Older Prime Agent, or one without a command the plugin needs:** bb says so and names what is missing.
+- **Skill rows** rely on a private part of Prime's Python kernel. If a Prime release changes it, the
+  [skill rows](SKILL-ROWS.md) disappear and everything else keeps working.
 - **Weekly check:** a GitHub workflow runs the plugin's tests against the newest Prime Agent from the stable and beta
   channels. When one fails, it opens an issue named "Compatibility: Prime Agent <version>".
 

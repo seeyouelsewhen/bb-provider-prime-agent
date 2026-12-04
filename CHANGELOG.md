@@ -2,6 +2,13 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.10] - 2026-12-04
+
+- Skill rows now come from the calls that really run: parallel calls (`asyncio.gather`), loops and nested calls each get
+  their own row, in subagents too.
+- A cell that only called skills is hidden; one that also printed keeps its row.
+- Skill rows can never break a cell: if anything goes wrong you only lose the rows.
+
 ## [0.2.9] - 2026-12-04
 
 - Subagents can use bb tools too: plans and tool rows land in the subagent's own thread, and questions go to the parent.

@@ -182,7 +182,7 @@ export const commandList = z
           name: z.string(),
           description: z.string().optional(),
           argumentHint: z.string().optional(),
-          sourceInfo: z.object({ path: z.string().optional() }).loose().optional(),
+          sourceInfo: z.object({ path: z.string().optional(), source: z.string().optional() }).loose().optional(),
         })
         .loose(),
     ),

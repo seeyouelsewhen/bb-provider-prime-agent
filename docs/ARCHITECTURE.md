@@ -44,7 +44,7 @@ the message window for it, which made busy threads flicker. Only the quota notic
 | Feature                                  | Start here                                                                                               |
 | ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | Python cell and tool rows                | `src/cell.ts`, `src/code-preview.ts`, `src/notice.ts`, `src/ui/cell-body.tsx`                            |
-| Skill rows (`bb-row` metadata)           | `src/skill-meta.ts`, `src/cell.ts`                                                                       |
+| Skill rows (`bb-row` metadata)           | `skill/src/bb/__init__.py`, `src/skill-calls.ts`, `src/skill-meta.ts`                                    |
 | Plugin updates without a restart         | `src/bridge/shim.ts`, `src/bridge/logic-contract.ts`                                                     |
 | `!cmd` shell turns                       | `src/user-bash.ts`                                                                                       |
 | Subagent threads                         | `src/bridge/child-thread.ts`, `src/ui/cancel-subagent.tsx`, the spawner in `server.ts`                   |

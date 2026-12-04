@@ -1,10 +1,14 @@
 """bb host tools for the bb thread this session runs in."""
 
 import asyncio
+import contextvars
 import functools
 import importlib
+import inspect
+import itertools
 import json
 import os
+import queue
 import socket
 import sys
 import threading
@@ -143,6 +147,222 @@ class _StreamTee:
             pass
 
 
+_SUMMARY_TEXT = 300
+_RESULT_TEXT = 4000
+_IN_SKILL: contextvars.ContextVar[bool] = contextvars.ContextVar("bb_in_skill", default=False)
+_CALL_IDS = itertools.count(1)
+_QUEUE_MAX = 2000
+_EVENTS: "queue.Queue[dict]" = queue.Queue()
+_logged: set[str] = set()
+_INSTRUMENTED = "__bb_instrumented__"
+_instrumented_modules: set[str] = set()
+_skills_named = False
+_sender: threading.Thread | None = None
+
+
+def _log_once(what: str, error: BaseException) -> None:
+    """Skill rows are a convenience: whatever goes wrong here costs rows, never a cell. Said once per cause."""
+    if what in _logged:
+        return
+    _logged.add(what)
+    try:
+        print(f"bb: no skill rows for {what}: {type(error).__name__}: {error}", file=sys.__stderr__)
+    except Exception:
+        pass
+
+
+def _short(value) -> str:
+    """One argument for the row: text as is (cut), numbers and flags by repr, containers by size, else the type."""
+    if isinstance(value, str):
+        return value[:_SUMMARY_TEXT]
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    if isinstance(value, (list, tuple, set, frozenset, dict)):
+        return f"{type(value).__name__}({len(value)})"
+    return f"<{type(value).__name__}>"
+
+
+def _result_text(value) -> str:
+    """The result for the transcript row: its `text` when it has one, else the text itself or its repr, cut."""
+    text = getattr(value, "text", None)
+    if not isinstance(text, str):
+        text = value if isinstance(value, str) else repr(value)
+    return text[:_RESULT_TEXT]
+
+
+def _send_events() -> None:
+    while True:
+        event = _EVENTS.get()
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(5)
+                sock.connect(_target()["socket"])
+                sock.sendall(json.dumps({"method": "skill_call", "params": event}).encode() + b"\n")
+                sock.recv(65536)
+        except Exception:
+            pass
+
+
+def _report(event: dict) -> None:
+    """Queued for the sender thread, which the call never waits for."""
+    global _sender
+    if _sender is None:
+        _sender = threading.Thread(target=_send_events, daemon=True)
+        _sender.start()
+    _EVENTS.put(event)
+
+
+def _summarize_args(signature, args, kwargs) -> dict:
+    try:
+        bound = signature.bind_partial(*args, **kwargs) if signature else None
+        items = bound.arguments.items() if bound else []
+        return {name: _short(value) for name, value in items if not name.startswith("_")}
+    except Exception:
+        return {f"arg{i}": _short(value) for i, value in enumerate(args)} | {k: _short(v) for k, v in kwargs.items()}
+
+
+def _no_end(result=None, error: BaseException | None = None) -> None:
+    return None
+
+
+def _call_events(skill: str, name: str, signature, args, kwargs):
+    """Reports the start of a call and returns what reports its end. Neither can raise: a call that worked stays one.
+
+    The end of a reported call is always queued, so a row is never left open."""
+    try:
+        if _EVENTS.qsize() >= _QUEUE_MAX:
+            # the bridge does not keep up (or is gone): this call is not reported at all, never half of it
+            return _no_end
+        call = f"{os.getpid()}:{next(_CALL_IDS)}"
+        started = time.monotonic()
+        arguments = _summarize_args(signature, args, kwargs)
+        _report({"id": call, "phase": "start", "skill": skill, "fn": name, "args": arguments})
+    except Exception as error:
+        _log_once("a call", error)
+        return _no_end
+
+    def end(result=None, error: BaseException | None = None) -> None:
+        try:
+            elapsed = round((time.monotonic() - started) * 1000)
+            event = {"id": call, "phase": "end", "skill": skill, "fn": name, "ms": elapsed}
+            if error is not None:
+                event["error"] = f"{type(error).__name__}: {error}"[:_RESULT_TEXT]
+            else:
+                event["result"] = _result_text(result)
+            _report(event)
+        except Exception as problem:
+            _log_once("a result", problem)
+            try:
+                _report({"id": call, "phase": "end", "skill": skill, "fn": name, "error": "result not shown"})
+            except Exception:
+                pass
+
+    return end
+
+
+def _instrument_function(skill: str, name: str, fn):
+    """The same function; each outermost call is reported to the bridge. Signature, result and errors are kept."""
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        signature = None
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            if _IN_SKILL.get():
+                return await fn(*args, **kwargs)
+            token = _IN_SKILL.set(True)
+            end = _call_events(skill, name, signature, args, kwargs)
+            try:
+                result = await fn(*args, **kwargs)
+            except BaseException as error:
+                end(error=error)
+                raise
+            finally:
+                _IN_SKILL.reset(token)
+            end(result)
+            return result
+
+    else:
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            if _IN_SKILL.get():
+                return fn(*args, **kwargs)
+            token = _IN_SKILL.set(True)
+            end = _call_events(skill, name, signature, args, kwargs)
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as error:
+                end(error=error)
+                raise
+            finally:
+                _IN_SKILL.reset(token)
+            end(result)
+            return result
+
+    setattr(wrapper, _INSTRUMENTED, True)
+    return wrapper
+
+
+def _instrument_module(skill: str, module) -> None:
+    root = skill.split(".")[0]
+    try:
+        items = list(vars(module).items())
+    except Exception as error:
+        _log_once(skill, error)
+        return
+    for name, fn in items:
+        try:
+            if name.startswith("_") or not callable(fn) or inspect.isclass(fn) or getattr(fn, _INSTRUMENTED, False):
+                continue
+            if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+                continue
+            if str(getattr(fn, "__module__", "")).split(".")[0] != root:
+                continue
+            setattr(module, name, _instrument_function(skill, name, fn))
+        except Exception as error:
+            _log_once(f"{skill}.{name}", error)
+
+
+def _instrument_skills() -> None:
+    """Wraps the public functions of the skill modules the bridge names, once each.
+
+    The module object in `sys.modules` is the one the kernel namespace holds."""
+    global _skills_named
+    if _skills_named:
+        return
+    try:
+        names = _call_sync("skills")
+    except Exception:
+        return
+    _skills_named = bool(names)
+    for skill in names or []:
+        module = sys.modules.get(skill)
+        if skill == __name__.split(".")[0] or skill in _instrumented_modules or not isinstance(module, type(sys)):
+            continue
+        _instrument_module(skill, module)
+        _instrumented_modules.add(skill)
+
+
+def _call_sync(method: str, **params):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(2)
+        sock.connect(_target()["socket"])
+        sock.sendall(json.dumps({"method": method, "params": params}).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    reply = json.loads(data)
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply["result"]
+
+
 def _wrap_edit() -> None:
     try:
         module = importlib.import_module("edit")
@@ -159,10 +379,20 @@ def _wrap_edit() -> None:
             pass
         return result
 
+    setattr(run, _INSTRUMENTED, True)  # reported as a diff above; not a skill call row
     module.run = run
 
 
-def _attach() -> None:
+_attached = False
+
+
+def _attach_session() -> None:
+    """Mirrors stdout/stderr and `edit()` to the bridge.
+
+    The session may be registered after the kernel started: this is tried again at each cell."""
+    global _attached
+    if _attached:
+        return
     try:
         target = _target()
         from rlm import repl
@@ -172,7 +402,46 @@ def _attach() -> None:
         tee.wrap(sys.stderr, "stderr")
     except Exception:
         return
+    _attached = True
     _wrap_edit()
 
 
-_attach()
+def _attach() -> None:
+    """The kernel's bootstrap imports the skills after this module and the bridge may register the session later:
+    attach and wrap the skills once the bootstrap's cell has yielded, and again at each cell start until that worked.
+
+    Nothing here may break the kernel or a cell. `rlm.repl._compile_cell` is private to the kernel runtime: if it is
+    not there, the hook is skipped and the skills are wrapped once after the bootstrap, or not at all (no rows)."""
+
+    def settle() -> None:
+        try:
+            _attach_session()
+            _instrument_skills()
+        except Exception as error:
+            _log_once("attach", error)
+
+    try:
+        from rlm import repl
+
+        compile_cell = repl._compile_cell
+
+        @functools.wraps(compile_cell)
+        def hooked(*args, **kwargs):
+            settle()
+            return compile_cell(*args, **kwargs)
+
+        repl._compile_cell = hooked
+    except Exception as error:
+        _log_once("hook", error)
+    try:
+        asyncio.get_running_loop().call_soon(settle)
+    except RuntimeError:
+        settle()
+    except Exception as error:
+        _log_once("start", error)
+
+
+try:
+    _attach()
+except Exception as error:  # never fail the import of `bb`
+    _log_once("import", error)

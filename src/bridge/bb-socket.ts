@@ -22,6 +22,7 @@ export interface BbResult {
   content: string;
   isError?: boolean;
 }
+import type { SkillCallEvent } from "../skill-calls.js";
 export interface BbHandlers {
   tools: DynamicTool[];
   call(name: string, args: Record<string, unknown>): Promise<BbResult>;
@@ -40,6 +41,10 @@ export interface BbHandlers {
   stream(text: string): void;
   /** One successful `edit()` in the kernel: the file and the replaced text. */
   diff(path: string, oldText: string, newText: string): void;
+  /** The modules of the skills whose calls the kernel reports (the user's and the project's, not Prime's own). */
+  skills(): string[] | Promise<string[]>;
+  /** The start or the end of one call to a skill's function, as the kernel saw it. */
+  skillCall(event: SkillCallEvent): void | Promise<void>;
 }
 export interface FormQuestion {
   id: string;
@@ -126,6 +131,11 @@ async function dispatch(h: BbHandlers, raw: unknown, beforeTools?: () => Promise
       return null;
     case "call":
       return text(await h.call(String(params.name), (params.args ?? {}) as Record<string, unknown>));
+    case "skills":
+      return h.skills();
+    case "skill_call":
+      await h.skillCall(params as unknown as SkillCallEvent);
+      return null;
     case "plan":
       h.plan(planSteps(params.steps));
       return null;
