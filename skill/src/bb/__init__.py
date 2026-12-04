@@ -433,6 +433,8 @@ def _attach() -> None:
             return compile_cell(*args, **kwargs)
 
         repl._compile_cell = hooked
+    except ImportError:
+        pass  # not a Prime kernel (no `rlm`): nothing to hook, not a problem
     except Exception as error:
         _log_once("hook", error)
     try:

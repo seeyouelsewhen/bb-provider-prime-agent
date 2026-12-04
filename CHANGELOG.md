@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [Unreleased]
+
+- The bb module is silent outside a Prime kernel.
+
 ## [0.2.11] - 2026-12-04
 
 - A thread stays active while a question waits for your answer, instead of showing idle.
