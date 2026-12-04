@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.4] - 2026-12-04
+
+- A new icon of its own, so the plugin is easy to tell apart in the marketplace and the Plugins page.
+
 ## [0.2.3] - 2026-12-04
 
 - A message you send while the agent is working shows once, not twice.

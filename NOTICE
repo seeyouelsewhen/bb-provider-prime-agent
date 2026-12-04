@@ -29,6 +29,6 @@ Third-party material
    - Prime Agent is not bundled, and the plugin does not change it.
 
 3. Names. "Prime", "Prime Agent" and "Prime Intellect" belong to Prime Intellect Ltd. They name the software this plugin works
-   with. icons/prime-agent.svg is an original drawing (a generic terminal glyph) and is covered by the MIT license.
+   with. icons/prime-agent.svg is an original drawing (a prime mark and a cursor in a rounded square) and is covered by the MIT license.
 
 Dependencies are installed from npm and keep their own licenses (see package-lock.json).
