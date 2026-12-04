@@ -361,7 +361,7 @@ export class PrimeBridge {
       }
     }
   }
-  /** The bb thread of a subagent: bb titles it "<session name>: <task>". */
+  /** The bb thread of a subagent: titled with the subagent's name. */
   private async childThread(s: Session, child: ChildSnapshot): Promise<string | undefined> {
     const known = this.childThreads.get(child.id);
     if (known) return known;
@@ -373,7 +373,7 @@ export class PrimeBridge {
         SHOW_TIMEOUT_MS,
       ),
     ) as { id: string; title: string | null; status?: string }[];
-    const found = listed.find((t) => t.title?.startsWith(`${child.sessionName}: `));
+    const found = listed.find((t) => t.title === child.sessionName);
     if (found) this.childThreads.set(child.id, found.id);
     else this.childThreadMisses.add(child.id);
     return found?.id;

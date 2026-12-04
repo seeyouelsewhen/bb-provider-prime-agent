@@ -21,6 +21,7 @@ import {
 import { RESUME_SESSION_ENV, SERVICE_TIERS, THINKING_LEVELS } from "./src/bridge/bridge.js";
 import { ATTACH_SESSION_ENV, REBIND_MARKER } from "./src/bridge/child-thread.js";
 import { primeCli } from "./src/cli.js";
+import { childThreadTitle } from "./src/delegation-label.js";
 import { mergeRosters } from "./src/roster.js";
 import { openThread, type OpenSdk } from "./src/open-thread.js";
 import { containingProject, type ProjectFolder } from "./src/project-index.js";
@@ -232,7 +233,7 @@ export default function plugin(bb: BbPluginApi): void {
     },
     async childThread({ threadId, name }) {
       const children = await bb.sdk.threads.list({ parentThreadId: threadId, limit: 200 });
-      const found = children.filter((t) => t.providerId === "prime" && t.title?.startsWith(`${name}: `));
+      const found = children.filter((t) => t.providerId === "prime" && t.title === name);
       return { threadId: (found.find((t) => t.status !== "error") ?? found[0])?.id ?? null };
     },
     async sessionAction({ hostId, ...action }) {
@@ -255,7 +256,7 @@ export default function plugin(bb: BbPluginApi): void {
       parentThreadId: parent.id,
       parentNotifications: "off",
       visibility: "visible",
-      title: label,
+      title: childThreadTitle(label),
       environment: { type: "reuse", environmentId: parent.environmentId! },
       pluginMetadata: { prime: { sessionId: childRef, parentSessionId } },
       input: [

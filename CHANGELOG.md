@@ -2,8 +2,9 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
-## [Unreleased]
+## [0.2.12] - 2026-12-04
 
+- Subagent threads are titled with the subagent's name only.
 - The bb module is silent outside a Prime kernel.
 
 ## [0.2.11] - 2026-12-04

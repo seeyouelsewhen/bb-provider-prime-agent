@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { briefTitle, splitLabel } from "../src/delegation-label.js";
+import { briefTitle, childThreadTitle, splitLabel } from "../src/delegation-label.js";
 
 describe("a subagent card's words", () => {
   it("splits the name from the brief at the first colon-space", () => {
@@ -18,5 +18,10 @@ describe("a subagent card's words", () => {
     expect(long.endsWith("\u2026")).toBe(true);
     expect(briefTitle("You are a tester")).toBe("You are a tester");
     expect(briefTitle("")).toBe("");
+  });
+
+  it("titles a subagent's thread with its name only", () => {
+    expect(childThreadTitle("sleeper: Run ONE python cell, exactly: import bb")).toBe("sleeper");
+    expect(childThreadTitle("solo")).toBe("solo");
   });
 });

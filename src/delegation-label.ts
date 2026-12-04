@@ -18,3 +18,6 @@ export function briefTitle(brief: string): string {
   const clean = pick.replace(/[.!?:]+$/, "");
   return clean.length > TITLE_MAX ? `${clean.slice(0, TITLE_MAX - 1).trimEnd()}\u2026` : clean;
 }
+
+/** The title of a subagent's bb thread: the subagent's name only (the brief is in the thread). */
+export const childThreadTitle = (label: string): string => splitLabel(label).name;
