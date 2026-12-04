@@ -1816,6 +1816,27 @@ describe("bridge conformance", () => {
     expect(types(fake)).toContain("prompt");
   });
 
+  it("a steer typed in bb during another client's run is sent once and not mirrored again when the daemon reports it back as a user message", async () => {
+    await bridge.request("thread/start", start("thr_steer"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    const user = (n: number, text: string) =>
+      frame("act-1", n, { type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
+    fake.push(user(2, "typed in the TUI"));
+    await bridge.until(() => bridge.tells.length === 1);
+    const open = deltas(bridge.outbound).find((d) => d.kind === "turn.open") as { providerTurnId: string };
+    fake.commands.length = 0;
+    await bridge.request(
+      "turn/steer",
+      turn("thr_steer", "creq_aaaaaaaaaq", "typed in bb", { expectedTurnId: open.providerTurnId }),
+    );
+    expect(types(fake)).toEqual(["steer"]);
+    fake.push(user(3, "typed in bb"));
+    fake.push(user(4, "typed in the TUI again"));
+    await bridge.until(() => bridge.tells.length === 2);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(bridge.tells.map((t) => t[1])).toEqual(["typed in the TUI", "typed in the TUI again"]);
+  });
+
   it("a mirrored prompt bb queued (its concurrency limit) and released long after the run ended is answered with an empty finished turn and never reaches the daemon", async () => {
     await bridge.request("thread/start", start("thr_late"));
     bridge.control.hold = true;

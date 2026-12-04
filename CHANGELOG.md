@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.3] - 2026-12-04
+
+- A message you send while the agent is working shows once, not twice.
+
 ## [0.2.2] - 2026-12-04
 
 - CI: GitHub Actions updated to current versions.

@@ -130,6 +130,8 @@ interface Session extends Stream {
   edits: Map<string, number>;
   /** Prompts of another client that bb was asked to show as the user's own message; bb sends each back as a turn that must not reach the daemon. */
   echoes: string[];
+  /** Steers bb itself sent to the daemon during a run: the daemon reports each one back as a user message, which must not be shown again. */
+  steered: string[];
   /** Events of another client's turn that wait for bb to take its prompt as a new turn: bb needs the turn opened after its own request, or it tags the prompt "Steer". */
   buffered?: PrimeEvent[][];
   startTimer?: ReturnType<typeof setTimeout>;
@@ -1128,6 +1130,7 @@ export class PrimeBridge {
       unregister: () => {},
       edits: new Map(),
       echoes: [],
+      steered: [],
     };
     s.unsubscribe = this.daemon.onSessionEvent((frame) => this.onEvent(s, s, frame));
     this.sessions.set(thread, s);
@@ -1338,7 +1341,15 @@ export class PrimeBridge {
     }
     const { text, images } = await promptParts(input);
     if (!text.trim() && !images.length) throw new DaemonError("empty_input");
-    if (steer) await this.daemon.request({ type: "steer", activeSessionId: s.activeId, message: text, images });
+    if (steer) {
+      s.steered.push(same(text));
+      await this.daemon
+        .request({ type: "steer", activeSessionId: s.activeId, message: text, images })
+        .catch((error) => {
+          s.steered.splice(s.steered.indexOf(same(text)), 1);
+          throw error;
+        });
+    }
     // streamingBehavior lifts the daemon's queued-input suspension left by abort/compact; on an idle session the prompt still runs at once.
     else {
       s.adapter.expectRun(runHandle);
@@ -1516,8 +1527,15 @@ export class PrimeBridge {
     if (stream === s) this.guard(s);
     if (stream === s) {
       const waiting = s.adapter.awaitingEcho;
-      for (const e of events)
-        if (e.type === "user.message") void this.echo(s, e.text, e.runHandle, waiting ? "auto" : "steer");
+      events = events.filter((e) => {
+        if (e.type !== "user.message") return true;
+        const own = s.steered.indexOf(same(e.text));
+        if (own !== -1) return void s.steered.splice(own, 1);
+        void this.echo(s, e.text, e.runHandle, waiting ? "auto" : "steer");
+        return true;
+      });
+      if (events.some((e) => e.type === "run.completed")) s.steered.length = 0;
+      if (!events.length) return;
       if (waiting) {
         s.buffered ??= [];
         s.buffered.push(events.filter((e) => e.type !== "user.message"));
