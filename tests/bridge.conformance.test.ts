@@ -777,6 +777,40 @@ describe("bridge conformance", () => {
     expect(cell).toMatchObject({ presentation: { suppress: true } });
   });
 
+  it("a turn whose cell is parked on a question stays open until the question is answered (bb shows a thread with a pending question as running)", async () => {
+    await bridge.request("thread/start", start("thr_q"));
+    await bridge.request("turn/start", turn("thr_q", "creq_aaaaaaaaaq", "ask"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(
+      frame("act-1", 2, {
+        type: "tool_execution_start",
+        toolCallId: "cq",
+        toolName: "python_repl",
+        args: { code: "x" },
+      }),
+    );
+    await bridge.settled((d) => d.kind === "item.open" && "key" in d && d.key.providerItemId === "cq");
+    const answer = kernel(SESSION, "ask_user", { question: "Which?" });
+    await bridge.until(() => bridge.outbound.some((m) => m.method === "interaction/request"));
+    // the kernel moved the cell to the background: the agent's run ends while the question is still pending
+    fake.push(frame("act-1", 3, { type: "agent_end" }));
+    fake.push(
+      frame("act-1", 4, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(deltas(bridge.outbound).some((d) => d.kind === "turn.boundary")).toBe(false);
+    const request = bridge.outbound.find((m) => m.method === "interaction/request")!;
+    bridge.logic.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { kind: "user_answer", answers: { q: { selected: [], freeText: "left" } } },
+      }),
+    );
+    expect(await answer).toEqual({ result: "left" });
+    await bridge.settled((d) => d.kind === "turn.boundary");
+  });
+
   it("thread/backgroundTask/stop on a cell task aborts the background cell and keeps the thread attached", async () => {
     await bridge.request("thread/start", start("thr_bg"));
     fake.commands.length = 0;

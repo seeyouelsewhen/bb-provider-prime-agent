@@ -2,6 +2,12 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.11] - 2026-12-04
+
+- A thread stays active while a question waits for your answer, instead of showing idle.
+- Agents are told to keep question options short; the details go in the description.
+- Stop always clears a waiting turn.
+
 ## [0.2.10] - 2026-12-04
 
 - Skill rows now come from the calls that really run: parallel calls (`asyncio.gather`), loops and nested calls each get

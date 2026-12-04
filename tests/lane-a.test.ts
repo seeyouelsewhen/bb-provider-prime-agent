@@ -530,3 +530,22 @@ describe("a shell that exits non-zero", () => {
     });
   });
 });
+
+describe("a run held open for a pending bb call", () => {
+  const idle = (n: number) =>
+    frame(n, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
+  const types = (events: PrimeEvent[]) => events.map((e) => e.type);
+  it("does not end on the daemon's say-so while the call waits, and the hold goes with the run, so a call that never returns cannot hold later runs", () => {
+    const adapter = Object.assign(new DaemonEventAdapter(), { holdRunEnd: true });
+    adapter.apply(frame(1, { type: "agent_start" }));
+    adapter.holdEnd = true;
+    adapter.apply(frame(2, { type: "agent_end" }));
+    expect(types(adapter.apply(idle(3)))).not.toContain("run.completed");
+    // the user stops the turn: the run ends interrupted and the hold is gone
+    expect(types(adapter.interrupt())).toContain("run.completed");
+    expect(adapter.holdEnd).toBe(false);
+    adapter.apply(frame(4, { type: "agent_start" }));
+    adapter.apply(frame(5, { type: "agent_end" }));
+    expect(types(adapter.apply(idle(6)))).toContain("run.completed");
+  });
+});

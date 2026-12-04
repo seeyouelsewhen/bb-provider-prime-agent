@@ -435,6 +435,8 @@ export class DaemonEventAdapter {
   get endedByAbort(): boolean {
     return this.pendingEnd && this.endStatus === "interrupted";
   }
+  /** A bb call (a question to the user) is waiting for its answer: the held run does not end on the daemon's say-so, so bb keeps showing the thread as running. */
+  holdEnd = false;
   private continuing = false;
   /** The held run ends: the daemon was asked and nothing is running or queued. */
   flushEnd(): PrimeEvent[] {
@@ -444,7 +446,7 @@ export class DaemonEventAdapter {
   apply(frame: SessionEvent): PrimeEvent[] {
     const e = frame.event;
     if (this.pendingEnd && e.type === "session_action_update") {
-      if (nothingFollows(e.actions)) {
+      if (nothingFollows(e.actions) && !this.holdEnd) {
         this.pendingEnd = false;
         return [...this.finish(this.endStatus), ...this.applyFrame(frame)];
       }
@@ -960,6 +962,8 @@ export class DaemonEventAdapter {
   }
 
   private finish(status: RunStatus, error?: string): PrimeEvent[] {
+    // A bb call that is still waiting (a question the user never answered, a hung tool) holds only the run it was made in.
+    this.holdEnd = false;
     if (!this.run) return [];
     const run = this.run;
     const errorInfo = error ? classifyProviderError(error, this.failureDetails) : undefined;

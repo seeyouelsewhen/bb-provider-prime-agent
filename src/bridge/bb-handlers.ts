@@ -32,6 +32,8 @@ export interface ToolHost {
   emit(events: PrimeEvent[]): void;
   /** The skills Prime loaded for this thread's session. */
   skills(): SkillInfo[] | Promise<SkillInfo[]>;
+  /** The last bb call of the thread ended: a turn held open for it may end now. */
+  callsEnded?(): void;
   /** The cell that made a skill call, so a cell with nothing else to show is hidden. */
   skillCalled(cell: string | undefined): void;
 }
@@ -67,7 +69,9 @@ export function bbHandlers(
     host.bbCalls++;
     const result = await run()
       .catch((error: Error): BbResult => ({ content: error.message, isError: true }))
-      .finally(() => host.bbCalls--);
+      .finally(() => {
+        if (!--host.bbCalls) host.callsEnded?.();
+      });
     host.push(() => [bbToolClose(key, tool, args, result, turn, presentations.get(tool))]);
     return result;
   };

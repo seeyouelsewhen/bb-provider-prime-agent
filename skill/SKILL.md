@@ -14,14 +14,14 @@ Only available in sessions started from a bb thread; elsewhere every call raises
     text = await bb.call("update_environment_directory", {"directory": "/path"})
     await bb.notify("halfway through the migration")
 
-- `ask_user(question, options=None, allow_free_text=True)` shows bb's question form and blocks until the user answers; returns the selected options joined with ", ", else the free text. At most 4 options.
+- `ask_user(question, options=None, allow_free_text=True)` shows bb's question form and blocks until the user answers; returns the selected options joined with ", ", else the free text. At most 4 options. Keep option labels short (1-4 words) and put details in the description: the label is the value the user gives.
 - `tools()` returns the bb tools of this thread as `[{"name", "description", "inputSchema"}]`.
 - `call(name, args)` runs a bb tool and returns its text result; a failed call raises `RuntimeError` with the tool's message.
 - `notify(text)` shows a progress line on the running cell in the bb transcript.
 
 ## How a slow answer reaches you
 
-`ask_user` blocks the Python cell on the bridge socket. When the user takes longer than the cell timeout (60 s by default), prime backgrounds the cell and the turn ends; the thread goes idle with the question still open. When the user answers, the cell completes and its `[cell-done]` notice, carrying the cell's output, wakes the session in a new turn. So make the cell's output carry the answer (`print(answer)` or end the cell with the expression) and keep the rest of the work for the cell that runs after the wake.
+`ask_user` blocks the Python cell on the bridge socket. When the user takes longer than the cell timeout (60 s by default), prime backgrounds the cell; the thread stays running (not idle) while the question is open. When the user answers, the cell completes and its `[cell-done]` notice, carrying the cell's output, wakes the session in a new turn. So make the cell's output carry the answer (`print(answer)` or end the cell with the expression) and keep the rest of the work for the cell that runs after the wake.
 
 ## What happens to an open question (bb 0.51, observed)
 

@@ -57,7 +57,8 @@ async def call(name: str, args: dict | None = None) -> str:
 async def ask_user(question: str, options: list | None = None, allow_free_text: bool = True) -> str:
     """Ask the user a question in bb and block until the answer: the chosen options joined with ", " or the free text.
 
-    options: [str | {"label": str, "description": str}].
+    options: [str | {"label": str, "description": str}]. Keep labels short (1-4 words): the label is the value
+    the user (or `bb thread interactions answer --choice`) gives; put details in the description.
 
     When the user takes longer than the cell timeout the cell is backgrounded and its
     [cell-done] notice brings the answer."""
@@ -68,7 +69,8 @@ async def ask_form(questions: list[dict]) -> dict:
     """Ask several related questions in one bb card and block until they are answered.
 
     Each question: {"id": str, "prompt": str, "header": str (short label, optional),
-    "options": [str | {"label": str, "description": str}] (optional), "multi": bool (several options may be chosen),
+    "options": [str | {"label": str, "description": str}] (optional; short labels, 1-4 words, details in description),
+    "multi": bool (several options may be chosen),
     "required": bool (default True), "free_text": bool (default True when there are no options)}.
     Returns {id: answer}: a string, or a list of strings for a multi-select question."""
     return await _request("ask_form", questions=questions)

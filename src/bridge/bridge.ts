@@ -386,7 +386,7 @@ export class PrimeBridge {
     const state = await this.daemon
       .request({ type: "get_state", activeSessionId: stream.activeId })
       .catch(() => undefined);
-    if (stream.adapter.pendingEnd && stateIsIdle(state, stream.adapter.endedByAbort))
+    if (stream.adapter.pendingEnd && !stream.adapter.holdEnd && stateIsIdle(state, stream.adapter.endedByAbort))
       this.emit(s, stream, stream.adapter.flushEnd());
   }
 
@@ -1185,11 +1185,16 @@ export class PrimeBridge {
       },
       set bbCalls(n: number) {
         s.bbCalls = n;
+        // A question waiting for its answer keeps the turn open: bb shows a thread with a pending question as running, not idle.
+        s.adapter.holdEnd = n > 0;
       },
       push: (task) => this.enqueue(s, task),
       emit: (events) => this.emit(s, s, events),
       skills: () => s.translator.skills,
       skillCalled: (cell) => s.translator.noteSkillCall(cell),
+      callsEnded: () => {
+        if (s.adapter.pendingEnd) void this.settleEnd(s, s);
+      },
     };
     s.tools = serveBb(
       s.registry.socket,
