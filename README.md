@@ -177,7 +177,14 @@ Other Prime Agent versions are not supported yet. New releases are listed in the
 
 ## Report a problem
 
-Open an issue at https://github.com/seeyouelsewhen/bb-provider-prime-agent/issues and include the output of:
+Report each problem where it can be fixed:
+
+- **This plugin** (Prime threads in bb, the Prime sessions page, installing this plugin):
+  https://github.com/seeyouelsewhen/bb-provider-prime-agent/issues
+- **bb itself:** https://github.com/get-bb/bb/issues
+- **Prime Agent itself**, also in its own terminal: https://github.com/PrimeIntellect-ai/prime-agent/issues
+
+For this plugin, include the output of:
 
 ```sh
 bb --version; prime-agent --version; uname -sm
@@ -186,6 +193,38 @@ prime-agent status
 ```
 
 Remove tokens and private paths first. For security problems, see [SECURITY.md](SECURITY.md).
+
+## Advanced
+
+**Install an older release, or pin one.** Add the release tag to the source:
+
+```sh
+bb plugin install --yes git:https://github.com/seeyouelsewhen/bb-provider-prime-agent.git@v0.1.1
+```
+
+**Turn the plugin off for a while.** `bb plugin disable provider-prime`, and `bb plugin enable provider-prime` to turn it
+back on. To check whether any plugin causes a problem, `bb plugin safe-mode on` stops every plugin you installed;
+`bb plugin safe-mode off` starts them again.
+
+**Prime Agent release channels.** `prime-agent update --stable` and `prime-agent update --nightly` switch the channel,
+and `prime-agent update --rollback` restores the previous version. This plugin supports Prime Agent 0.10.7 only, so stay
+on that version.
+
+**Scripts and CI.** Add `--yes` to `bb plugin install`. Prime's sign-in (`/login`) is interactive, so sign in once by
+hand on each machine.
+
+**No sudo needed.** Everything installs in your home folder: `~/.local` (Prime Agent), `~/.bb` (bb and its plugins),
+`~/.prime` (Prime's sessions and settings) and `~/.agents/skills/bb` (the `bb` skill).
+
+**Behind a proxy.** We have not tested this. The Prime installer (`curl`), `npx` and `git` follow the usual
+`HTTPS_PROXY` variable, and Node.js reads an extra company CA certificate from `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`.
+Do not turn off TLS checks.
+
+**Telemetry.** The plugin sends none. Prime Agent sends pseudonymous usage metrics (never prompts, code or file paths);
+`prime-agent telemetry off` turns them off.
+
+**Read the code before you install.** Clone the repository, read it, and install from the folder (see
+[From source](#from-source)).
 
 ## From source
 

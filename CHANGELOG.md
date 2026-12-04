@@ -2,6 +2,12 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.1.3] - 2026-12-04
+
+- Docs: an Advanced section in the README: pinning or rolling back a release, turning the plugin off, safe mode, Prime
+  Agent release channels, scripts and CI, install paths, proxies, and telemetry.
+- Docs: "Report a problem" says where each kind of problem goes: this plugin, bb, or Prime Agent.
+
 ## [0.1.2] - 2026-12-04
 
 - Docs: a full install guide in the README: requirements, install on a desktop or a Linux server, a first-run sign-in,
