@@ -5,8 +5,13 @@ import { usageBaseline } from "./usage-baseline.js";
 import { isRestartResume, RESTART_RESUME_NOTICE } from "./restart-resume.js";
 import { recentHistory } from "./recent-history.js";
 import { taskText, userText } from "./daemon-events.js";
-import type { PromptInput, ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import type { Server as NetServer } from "node:net";
+import type { DynamicTool, PromptInput, ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import { bbSocketPath, dropReportedDiffs, serveBb, type BbHandlers, type BbResult } from "./bb-socket.js";
+import { bbHandlers, type ToolHost } from "./bb-handlers.js";
+import { registerBbSession } from "../bb-session-registry.js";
 import type { ThreadRequest } from "./commands.js";
+import { debug } from "./debug.js";
 import { DaemonClient, DaemonError, log } from "./daemon-client.js";
 import { promptParts } from "./prompt-parts.js";
 import { stopBackgroundTask } from "./background-task.js";
@@ -30,6 +35,12 @@ export const REBIND_MARKER = "[bb thread re-attached to this Prime subagent]";
  */
 const hosted: Set<string> = ((globalThis as { __primeHostedChildThreads?: Set<string> }).__primeHostedChildThreads ??=
   new Set<string>());
+/**
+ * The child threads any logic of this process holds. While a newer build runs beside an older one, each has its own `threads`; a thread the
+ * older logic still holds (bb opened it, and it is running) must not be driven a second time by the newer logic, which would show every event twice.
+ */
+const heldThreads: Set<string> = ((globalThis as { __primeHeldChildThreads?: Set<string> }).__primeHeldChildThreads ??=
+  new Set<string>());
 const isRebind = (text: string): boolean => text.trim() === REBIND_MARKER;
 /** What the bridge lends to a child thread: its daemon connection, its two outbound channels and the image dir. */
 export interface BridgeInternals {
@@ -43,8 +54,32 @@ export interface BridgeInternals {
   rebind(thread: string): void;
   notify(method: string, params: unknown): void;
   deltas(threadId: string, deltas: ThreadDelta[]): void;
+  /** Runs a bb tool for the thread through the server. */
+  forwardTool(call: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+    providerThreadId: string;
+    threadId: string;
+    scope: object;
+  }): Promise<BbResult>;
+  /** Ends the tool calls still waiting on `scope` (a thread that goes away). */
+  dropToolCalls(scope: object, reason: string): void;
+}
+/** How long a `bb` call from a subagent waits for bb to bind its thread, which tells it which tools it has. */
+export const TOOLS_BIND_MS = 20_000;
+/** The kernel's `bb` module in a subagent: its own socket, its calls shown in the subagent's thread. The tools are known once bb has bound the thread. */
+interface ChildTools {
+  server: NetServer;
+  host: ToolHost;
+  handlers: BbHandlers;
+  bound: boolean;
+  /** Settles when bb binds the thread (and so sends its tools). */
+  ready: { promise: Promise<void>; resolve(): void };
+  asked: boolean;
 }
 interface ChildThread {
+  /** The bridge (of the logic) that holds this thread. */
+  bridge: BridgeInternals;
   thread: string;
   activeId: string;
   sessionId: string;
@@ -65,6 +100,9 @@ interface ChildThread {
   recordRunning?: boolean;
   /** A turn opened for a sent message whose agent_start has not arrived yet. */
   pendingRun?: string;
+  tools?: ChildTools;
+  edits: Map<string, number>;
+  bbCalls: number;
   unsubscribe(): void;
 }
 const childState = z
@@ -81,12 +119,17 @@ export function attachChildThread(bridge: BridgeInternals, request: ThreadReques
     if (!marker) return undefined;
     // A thread the parent's bridge has been driving is taken over by bb's own attach.
     const driven = threads.get(thread);
-    if (driven?.driven) void release(bridge, driven);
-    else if (driven) throw new DaemonError("already_attached");
+    // Its tool server stays up: a call waiting on it is answered once this attach brings the tools.
+    const carry = driven?.driven ? driven.tools : undefined;
+    if (driven?.driven) {
+      driven.tools = undefined;
+      void release(bridge, driven);
+    } else if (driven) throw new DaemonError("already_attached");
+    const tools = request.params.dynamicTools ?? [];
     const attached =
       request.method === "thread/resume"
-        ? attach(bridge, thread, request.params.providerThreadId, "resume")
-        : attach(bridge, thread, marker, "bind");
+        ? attach(bridge, thread, request.params.providerThreadId, "resume", tools, carry)
+        : attach(bridge, thread, marker, "bind", tools, carry);
     return attached.then((result) => {
       const c = threads.get(thread);
       if (c)
@@ -121,6 +164,8 @@ async function attach(
   thread: string,
   selector: string,
   mode: "bind" | "resume" | "drive",
+  tools?: DynamicTool[],
+  carry?: ChildTools,
 ): Promise<unknown> {
   const info = attachInfo.parse(
     await bridge.daemon.request({
@@ -133,6 +178,7 @@ async function attach(
     await bridge.daemon.request({ type: "get_state", activeSessionId: info.activeSessionId }),
   );
   const c: ChildThread = {
+    bridge,
     thread,
     activeId: info.activeSessionId,
     sessionId: state.sessionId,
@@ -141,14 +187,20 @@ async function attach(
     // A steer ends the run and starts the next at once: bb keeps it one turn.
     adapter: Object.assign(new DaemonEventAdapter(), { holdRunEnd: true }),
     translator: new PrimeEventTranslator(undefined, bridge.imageDir),
+    edits: new Map(),
+    bbCalls: 0,
     unsubscribe: () => {},
   };
+  if (carry) {
+    c.tools = carry;
+    carry.host = toolHost(bridge, c);
+  }
   if (mode === "bind") c.snapshot = info.snapshot;
   if (mode !== "drive") hosted.add(thread);
   const onEvent = bridge.daemon.onSessionEvent((frame) => {
     if (frame.activeSessionId !== c.activeId) return;
     if (c.waiting && frame.event.type === "agent_start") endWaiting(bridge, c);
-    emit(bridge, c, c.adapter.apply(frame));
+    emit(bridge, c, dropReportedDiffs(c.adapter.apply(frame), c.edits));
     if (c.adapter.pendingEnd) void settleEnd(bridge, c, frame.meta.sequence);
     if (c.adapter.activeRun) c.pendingRun = undefined;
     rewait(bridge, c, frame.meta.sequence);
@@ -161,10 +213,15 @@ async function attach(
   c.unsubscribe = () => {
     onEvent();
     onFrame();
+    c.tools?.server.close();
+    bridge.dropToolCalls(c, "bb thread session closed");
   };
   if (mode === "drive") c.driven = true;
   bridge.daemon.hold(c.activeId);
   threads.set(thread, c);
+  peers.add(peer);
+  heldThreads.add(thread);
+  serveChildTools(bridge, c, tools);
   bridge.notify("thread/identity", { threadId: thread, providerThreadId: c.sessionId, sessionRestorable: false });
   bridge.deltas(thread, [{ kind: "session.reset" }]);
   emit(bridge, c, await usageBaseline(bridge.daemon, c.activeId));
@@ -197,7 +254,7 @@ function rewait(bridge: BridgeInternals, c: ChildThread, seq: number): void {
   if (c.adapter.activeRun) return;
   if (c.parked && !c.waiting && !c.pendingRun && (c.recordRunning || bridge.working(c.childId)))
     startWaiting(bridge, c, seq);
-  else releaseSettledDriven(bridge);
+  else releaseSettledDriven();
 }
 
 function startWaiting(bridge: BridgeInternals, c: ChildThread, seq: number): void {
@@ -212,21 +269,41 @@ function endWaiting(bridge: BridgeInternals, c: ChildThread, settled = false): v
   emit(bridge, c, [{ type: "run.completed", runHandle: c.waiting, status: "completed" }]);
   c.waiting = undefined;
 }
+/**
+ * Record and roster changes reach the logic that has the parent attached, which may be a newer build than the one holding a child thread
+ * (a child that is still working stays on its older logic until its own idle edge). Every logic of the process therefore listens: the one
+ * that hears a change tells all of them, and each applies it to its own threads through the bridge that holds them.
+ */
+interface Peer {
+  record(childId: string, status: string, working: (childId: string) => boolean): void;
+  roster(working: (childId: string) => boolean): void;
+}
+const peers: Set<Peer> = ((globalThis as { __primeChildPeers?: Set<Peer> }).__primeChildPeers ??= new Set<Peer>());
+const peer: Peer = {
+  record(childId, status, working) {
+    for (const c of threads.values()) {
+      if (c.childId !== childId) continue;
+      c.recordRunning = status === "running";
+      if (!c.recordRunning && !working(childId)) endWaiting(c.bridge, c, true);
+    }
+    releaseSettledDriven();
+  },
+  roster(working) {
+    for (const c of threads.values())
+      if (c.parked && !c.recordRunning && !working(c.childId)) endWaiting(c.bridge, c, true);
+    releaseSettledDriven();
+  },
+};
+peers.add(peer);
+
 /** The parent's record for a subagent changed: a thread held open for a subagent that is only waiting closes when the record says it is no longer running. */
 export function childRecordChanged(bridge: BridgeInternals, childId: string, status: string): void {
-  for (const c of threads.values()) {
-    if (c.childId !== childId) continue;
-    c.recordRunning = status === "running";
-    if (!c.recordRunning && !bridge.working(childId)) endWaiting(bridge, c, true);
-  }
-  releaseSettledDriven(bridge);
+  for (const peer of peers) peer.record(childId, status, (id) => bridge.working(id));
 }
 
 /** The roster changed: a subagent thread held open as waiting closes once its subagent no longer owes work. */
 export function childRosterChanged(bridge: BridgeInternals): void {
-  for (const c of threads.values())
-    if (c.parked && !c.recordRunning && !bridge.working(c.childId)) endWaiting(bridge, c, true);
-  releaseSettledDriven(bridge);
+  for (const peer of peers) peer.roster((id) => bridge.working(id));
 }
 
 function emit(bridge: BridgeInternals, c: ChildThread, events: PrimeEvent[]): void {
@@ -404,6 +481,7 @@ async function discard(bridge: BridgeInternals, c: ChildThread): Promise<unknown
 async function release(bridge: BridgeInternals, c: ChildThread): Promise<void> {
   c.unsubscribe();
   threads.delete(c.thread);
+  heldThreads.delete(c.thread);
   emit(bridge, c, interrupt(c));
   await bridge.daemon.drop(c.activeId);
 }
@@ -416,14 +494,14 @@ export const hasChildThread = (childId: string): boolean => [...threads.values()
  * its history, then its runs live, or a waiting turn while it owes work. The thread is let go once the subagent settles.
  */
 export async function driveChildThread(bridge: BridgeInternals, thread: string, sessionId: string): Promise<void> {
-  if (threads.has(thread)) return;
+  if (threads.has(thread) || heldThreads.has(thread)) return;
   await attach(bridge, thread, sessionId, "drive");
 }
 
 /** Lets go of the driven threads of subagents that no longer owe work and have no run in progress. */
-export function releaseSettledDriven(bridge: BridgeInternals): void {
+export function releaseSettledDriven(): void {
   for (const c of threads.values())
-    if (c.driven && !c.parked && !c.waiting && !c.adapter.activeRun) void release(bridge, c);
+    if (c.driven && !c.parked && !c.waiting && !c.adapter.activeRun) void release(c.bridge, c);
 }
 
 /** The thread/resume of every child thread bb opened here (driven ones are found again by the parent). */
@@ -433,5 +511,133 @@ export function childLaunches(): { method: string; params: unknown }[] {
 
 /** Lets go of every child thread: detach only. */
 export async function releaseChildThreads(bridge: BridgeInternals): Promise<void> {
+  peers.delete(peer);
   await Promise.all([...threads.values()].map((c) => release(bridge, c)));
+}
+
+/** The child threads bb opened on this logic (the parent's driven ones move with their parent) and whether each can move to a newer build now. */
+export function childThreadStates(bridge: BridgeInternals): { thread: string; idle: boolean }[] {
+  return [...threads.values()]
+    .filter((c) => c.launch && !c.driven)
+    .map((c) => ({ thread: c.thread, idle: !childBusy(bridge, c) }));
+}
+
+/** What keeps a child thread from moving to a newer build now: a run, a bb call, work the subagent still owes its parent (a background cell), or a background task shown as running. */
+function childBusy(bridge: BridgeInternals, c: ChildThread): string | undefined {
+  if (c.adapter.activeRun) return `run ${c.adapter.activeRun}`;
+  if (c.waiting) return "waiting";
+  if (c.pendingRun) return "pending run";
+  if (c.parked) return "parked";
+  if (c.bbCalls) return "bb call";
+  if (c.recordRunning || bridge.working(c.childId)) return "owes work";
+  if (c.translator.backgroundOpen) return "background task";
+  return undefined;
+}
+
+/** Lets one idle child thread go (detach only) and says how to attach it again. */
+export async function takeChildThread(
+  bridge: BridgeInternals,
+  thread: string,
+): Promise<{ method: string; params: unknown }[] | undefined> {
+  const c = threads.get(thread);
+  const held = !c ? "unknown thread" : !c.launch ? "no launch" : c.driven ? "driven" : childBusy(bridge, c);
+  debug(`takeChildThread ${thread}: ${held ? `kept (${held})` : "moved"}`);
+  if (!c || held) return undefined;
+  const launch = c.launch!;
+  await release(bridge, c);
+  return [launch];
+}
+
+/** The parent session moves to a newer logic: its driven subagent threads are let go here, and driven again there. */
+export async function releaseDrivenChildren(bridge: BridgeInternals, parentSessionId: string): Promise<void> {
+  await Promise.all(
+    [...threads.values()].filter((c) => c.driven && c.parent === parentSessionId).map((c) => release(bridge, c)),
+  );
+}
+
+function toolHost(bridge: BridgeInternals, c: ChildThread): ToolHost {
+  return {
+    thread: c.thread,
+    providerThreadId: c.sessionId,
+    adapter: c.adapter,
+    edits: c.edits,
+    get bbCalls() {
+      return c.bbCalls;
+    },
+    set bbCalls(n: number) {
+      c.bbCalls = n;
+    },
+    push: (task) => bridge.deltas(c.thread, task()),
+    emit: (events) => emit(bridge, c, events),
+  };
+}
+
+/**
+ * The `bb` module in a subagent's kernel finds its socket by the subagent's session id. With `tools` (bb bound the thread and sent them) the
+ * calls are served at once; without (the parent's bridge attached the thread itself) the first `tools` or `call` asks bb to bind it, once,
+ * and waits for the tools. A subagent cannot ask the user: it asks its parent.
+ */
+function serveChildTools(bridge: BridgeInternals, c: ChildThread, tools: DynamicTool[] | undefined): void {
+  const forward = (call: { toolName: string; arguments: Record<string, unknown> }) =>
+    bridge.forwardTool({ ...call, providerThreadId: c.sessionId, threadId: c.thread, scope: c });
+  if (c.tools) {
+    // Carried over from the driven attach: bb has bound the thread now.
+    c.tools.handlers = bbHandlers(c.tools.host, tools ?? [], { forward });
+    c.tools.bound = true;
+    c.tools.ready.resolve();
+    return;
+  }
+  let resolve!: () => void;
+  const ready = { promise: new Promise<void>((r) => (resolve = r)), resolve };
+  const host = toolHost(bridge, c);
+  const t: ChildTools = {
+    server: undefined as unknown as NetServer,
+    host,
+    handlers: bbHandlers(host, tools ?? [], { forward }),
+    bound: tools !== undefined,
+    ready,
+    asked: false,
+  };
+  if (t.bound) resolve();
+  const bind = async (): Promise<void> => {
+    if (t.bound) return;
+    if (!t.asked) {
+      t.asked = true;
+      hosted.add(c.thread);
+      bridge.rebind(c.thread);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      t.ready.promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("bb has not bound this subagent's thread; try again")),
+          TOOLS_BIND_MS,
+        );
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const proxy: BbHandlers = {
+    get tools() {
+      return t.handlers.tools;
+    },
+    call: async (name, args) => (await bind(), t.handlers.call(name, args)),
+    askUser: (...a) => t.handlers.askUser(...a),
+    askForm: (...a) => t.handlers.askForm(...a),
+    plan: (s) => t.handlers.plan(s),
+    notify: (x) => t.handlers.notify(x),
+    stream: (x) => t.handlers.stream(x),
+    diff: (p, o, n) => t.handlers.diff(p, o, n),
+  };
+  t.server = serveBb(bbSocketPath(c.thread), proxy, bind);
+  t.server.on("close", registerBbSession(c.sessionId, { socket: bbSocketPath(c.thread), threadId: c.thread }));
+  c.tools = t;
+}
+
+/** Whether a subagent thread the parent's bridge drives is in the middle of a run or a bb call: the parent cannot move then, as the move lets those threads go. */
+export function drivenChildrenBusy(parentSessionId: string): boolean {
+  return [...threads.values()].some(
+    (c) => c.driven && c.parent === parentSessionId && (c.adapter.activeRun || c.pendingRun || c.bbCalls),
+  );
 }

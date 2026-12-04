@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { createConnection } from "node:net";
+import { describe, expect, it, vi } from "vitest";
 import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
 import {
   attachChildThread,
@@ -9,10 +10,21 @@ import {
   hasChildThread,
   releaseChildThreads,
   releaseSettledDriven,
+  childThreadStates,
+  takeChildThread,
+  drivenChildrenBusy,
   REBIND_MARKER,
   type BridgeInternals,
 } from "../src/bridge/child-thread.js";
 import type { DaemonClient, SessionEvent } from "../src/bridge/daemon-client.js";
+
+const registry = vi.hoisted(() => new Map<string, { socket: string; threadId: string }>());
+vi.mock("../src/bb-session-registry.js", () => ({
+  registerBbSession: (id: string, entry: { socket: string; threadId: string }) => {
+    registry.set(id, entry);
+    return () => registry.get(id) === entry && registry.delete(id);
+  },
+}));
 
 const PARENT = "01a2-parent",
   CHILD = "01a2-child";
@@ -21,6 +33,8 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     notices: unknown[] = [],
     deltas: ThreadDelta[] = [],
     rebinds: string[] = [],
+    forwarded: Record<string, unknown>[] = [],
+    gate = { current: Promise.resolve() },
     listeners: ((frame: SessionEvent) => void)[] = [];
   const daemon = {
     async request(command: Record<string, unknown>) {
@@ -85,8 +99,10 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     rebind: (thread) => rebinds.push(thread),
     notify: (method, params) => notices.push({ method, params }),
     deltas: (_thread, d) => deltas.push(...d),
+    forwardTool: async (call) => (forwarded.push(call), await gate.current, { content: "tool ran" }),
+    dropToolCalls: () => {},
   };
-  return { bridge, commands, notices, deltas, event, rebinds };
+  return { bridge, commands, notices, deltas, event, rebinds, forwarded, gate };
 }
 const options = { permissionMode: "full", envVars: { PRIME_ATTACH_SESSION_ID: "act1" } } as never;
 const start = (thread: string) =>
@@ -195,12 +211,12 @@ describe("child thread", () => {
     bridge.owed.working = false;
     childRecordChanged(bridge, "sub-1", "done");
     expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary", status: "completed" });
-    releaseSettledDriven(bridge);
+    releaseSettledDriven();
     const before = deltas.length;
     await driveChildThread(bridge, "thr_d", "act1");
     expect(deltas.length).toBeGreaterThan(before);
     childRecordChanged(bridge, "sub-1", "done");
-    releaseSettledDriven(bridge);
+    releaseSettledDriven();
   });
   it("bb opening a driven thread takes it over instead of failing with already_attached", async () => {
     const { bridge } = fakeBridge("running");
@@ -417,5 +433,179 @@ describe("daemon contract recording: child-send-while-running.jsonl (documentati
     expect(commands.map((c) => c.type)).not.toContain("send_message");
     expect(commands.map((c) => c.type)).not.toContain("prompt");
     expect(deltas.slice(before).map((d) => d.kind)).toContain("input.accepted");
+  });
+});
+
+/** What the kernel's `bb` module does: one request on the session's socket. */
+const kernel = (id: string, method: string, params: object = {}): Promise<{ result?: unknown; error?: string }> =>
+  new Promise((resolve, reject) => {
+    const entry = registry.get(id);
+    if (!entry) return reject(new Error("no registry entry"));
+    const socket = createConnection(entry.socket);
+    let data = "";
+    socket.on("data", (chunk) => (data += chunk));
+    socket.on("end", () => resolve(JSON.parse(data)));
+    socket.on("error", reject);
+    socket.write(JSON.stringify({ method, params }) + "\n");
+  });
+const TOOL = { name: "browse", description: "Open a page", inputSchema: { type: "object" } };
+
+describe("bb tools in a subagent", () => {
+  it("a thread bb starts serves the tools it was given on the subagent's own socket, shows each call in the subagent's thread and sends it under that thread", async () => {
+    const { bridge, deltas, forwarded } = fakeBridge("running");
+    await attachChildThread(bridge, {
+      id: 1,
+      method: "thread/start",
+      params: { threadId: "thr_tools", cwd: "/", instructionMode: "append", options, dynamicTools: [TOOL] },
+    } as never);
+    expect(registry.get(CHILD)?.threadId).toBe("thr_tools");
+    expect(await kernel(CHILD, "tools")).toEqual({ result: [TOOL] });
+    expect(await kernel(CHILD, "call", { name: "browse", args: { url: "x" } })).toEqual({ result: "tool ran" });
+    expect(forwarded).toMatchObject([
+      { toolName: "browse", arguments: { url: "x" }, providerThreadId: CHILD, threadId: "thr_tools" },
+    ]);
+    expect(deltas.filter((d) => d.kind === "item.open" || d.kind === "item.close")).toHaveLength(2);
+    await releaseChildThreads(bridge);
+    await vi.waitFor(() => expect(registry.has(CHILD)).toBe(false));
+  });
+
+  it("refuses a question to the user and says to ask the parent", async () => {
+    const { bridge } = fakeBridge("running");
+    await attachChildThread(bridge, {
+      id: 1,
+      method: "thread/start",
+      params: { threadId: "thr_ask", cwd: "/", instructionMode: "append", options, dynamicTools: [TOOL] },
+    } as never);
+    expect(await kernel(CHILD, "ask_user", { question: "ok?" })).toEqual({
+      error: expect.stringContaining("send your question to your parent"),
+    });
+    await releaseChildThreads(bridge);
+  });
+
+  it("a thread the parent drives asks bb to bind it on the first call, once, and answers when bb's resume brings the tools", async () => {
+    const { bridge, rebinds } = fakeBridge("running");
+    await driveChildThread(bridge, "thr_late", CHILD);
+    expect(registry.get(CHILD)?.threadId).toBe("thr_late");
+    const first = kernel(CHILD, "tools");
+    await vi.waitFor(() => expect(rebinds).toEqual(["thr_late"]));
+    const second = kernel(CHILD, "call", { name: "browse" });
+    await attachChildThread(bridge, {
+      id: 3,
+      method: "thread/resume",
+      params: {
+        threadId: "thr_late",
+        providerThreadId: CHILD,
+        cwd: "/",
+        instructionMode: "append",
+        options,
+        dynamicTools: [TOOL],
+      },
+    } as never);
+    expect(await first).toEqual({ result: [TOOL] });
+    expect(await second).toEqual({ result: "tool ran" });
+    expect(rebinds).toEqual(["thr_late"]);
+    expect(registry.get(CHILD)?.threadId).toBe("thr_late");
+    await releaseChildThreads(bridge);
+  });
+
+  it("a thread with a bb call in flight is not idle, so neither it nor its parent moves to a newer build", async () => {
+    const { bridge, gate } = fakeBridge("running");
+    let release!: () => void;
+    gate.current = new Promise<void>((resolve) => (release = resolve));
+    await attachChildThread(bridge, {
+      id: 1,
+      method: "thread/resume",
+      params: {
+        threadId: "thr_move",
+        providerThreadId: CHILD,
+        cwd: "/",
+        instructionMode: "append",
+        options,
+        dynamicTools: [TOOL],
+      },
+    } as never);
+    expect(childThreadStates(bridge)).toEqual([{ thread: "thr_move", idle: true }]);
+    const call = kernel(CHILD, "call", { name: "browse" });
+    await vi.waitFor(() => expect(childThreadStates(bridge)).toEqual([{ thread: "thr_move", idle: false }]));
+    expect(await takeChildThread(bridge, "thr_move")).toBeUndefined();
+    release();
+    await call;
+    expect(childThreadStates(bridge)).toEqual([{ thread: "thr_move", idle: true }]);
+    await releaseChildThreads(bridge);
+  });
+
+  it("a driven subagent thread in the middle of a run keeps its parent from moving", async () => {
+    const { bridge, event } = fakeBridge("running");
+    await driveChildThread(bridge, "thr_drv", CHILD);
+    expect(drivenChildrenBusy(PARENT)).toBe(false);
+    event(20, { type: "agent_start" });
+    expect(drivenChildrenBusy(PARENT)).toBe(true);
+    expect(drivenChildrenBusy("another-parent")).toBe(false);
+    event(21, { type: "agent_end" });
+    event(21, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
+    await vi.waitFor(() => expect(drivenChildrenBusy(PARENT)).toBe(false));
+    await releaseChildThreads(bridge);
+  });
+
+  it("a newer build running beside an older one does not drive a thread the older one holds (every event would show twice)", async () => {
+    const older = fakeBridge("running");
+    await attachChildThread(older.bridge, {
+      id: 1,
+      method: "thread/resume",
+      params: { threadId: "thr_two", providerThreadId: CHILD, cwd: "/", instructionMode: "append", options },
+    } as never);
+    vi.resetModules();
+    const newer = await import("../src/bridge/child-thread.js");
+    const second = fakeBridge("running");
+    await newer.driveChildThread(second.bridge, "thr_two", CHILD);
+    expect(second.commands).toEqual([]);
+    await releaseChildThreads(older.bridge);
+    await newer.driveChildThread(second.bridge, "thr_two", CHILD);
+    expect(second.commands.map((c) => c.type)).toContain("attach");
+    await newer.releaseChildThreads(second.bridge);
+  });
+
+  it("a child thread whose subagent still owes its parent work (a background cell) is not idle, so it does not move and orphan the running row", async () => {
+    const { bridge } = fakeBridge("running");
+    await attachChildThread(bridge, {
+      id: 1,
+      method: "thread/resume",
+      params: { threadId: "thr_owes", providerThreadId: CHILD, cwd: "/", instructionMode: "append", options },
+    } as never);
+    bridge.owed.working = true;
+    expect(childThreadStates(bridge)).toEqual([{ thread: "thr_owes", idle: false }]);
+    expect(await takeChildThread(bridge, "thr_owes")).toBeUndefined();
+    bridge.owed.working = false;
+    expect(childThreadStates(bridge)).toEqual([{ thread: "thr_owes", idle: true }]);
+    await releaseChildThreads(bridge);
+  });
+
+  it("a child that stays on an older logic hears its record settle from the newer logic that has the parent", async () => {
+    const older = fakeBridge("running");
+    await attachChildThread(older.bridge, start("thr_old"));
+    await attachChildThread(older.bridge, turn("thr_old", "req-1", "[marker]"));
+    expect(older.deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:7" });
+    vi.resetModules();
+    const newer = await import("../src/bridge/child-thread.js");
+    const second = fakeBridge("running");
+    newer.childRecordChanged(second.bridge, "sub-1", "done");
+    expect(older.deltas.at(-1)).toMatchObject({
+      kind: "turn.boundary",
+      providerTurnId: "waiting:7",
+      status: "completed",
+    });
+    await releaseChildThreads(older.bridge);
+  });
+
+  it("a logic that closes leaves the shared peers, and a thread attached later joins them again", async () => {
+    const peers = (globalThis as unknown as { __primeChildPeers: Set<unknown> }).__primeChildPeers;
+    const { bridge } = fakeBridge("running");
+    await attachChildThread(bridge, start("thr_peer"));
+    const joined = peers.size;
+    await releaseChildThreads(bridge);
+    expect(peers.size).toBe(joined - 1);
+    await attachChildThread(bridge, start("thr_peer"));
+    expect(peers.size).toBe(joined);
+    await releaseChildThreads(bridge);
   });
 });

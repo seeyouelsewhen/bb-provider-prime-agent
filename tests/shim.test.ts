@@ -17,7 +17,7 @@ class FakeLogic implements BridgeLogic {
   busy = false;
   constructor(
     readonly name: string,
-    private readonly threads: LogicState["threads"] = [],
+    private readonly attached: LogicState["threads"] = [],
   ) {}
   handleLine(line: string) {
     this.lines.push(line);
@@ -29,7 +29,7 @@ class FakeLogic implements BridgeLogic {
     return !this.busy;
   }
   state(): LogicState {
-    return { setup: [{ method: "initialize", params: { from: this.name } }], threads: this.threads };
+    return { setup: [{ method: "initialize", params: { from: this.name } }], threads: this.attached };
   }
   async restore(state: LogicState) {
     this.restored = state;
@@ -257,5 +257,176 @@ describe("the shim swaps the bridge logic without losing the process's threads",
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(writes).toEqual(["a line bb gets when the run ends"]);
     expect(v2.started).toMatchObject({ handover: true });
+  });
+});
+
+/** A logic that serves threads one by one, as the real one does. */
+class ThreadLogic extends FakeLogic {
+  served = new Map<string, boolean>();
+  write: (line: string) => void = () => {};
+  taken: string[] = [];
+  threads() {
+    return [...this.served].map(([thread, idle]) => ({ thread, idle }));
+  }
+  async takeThread(thread: string) {
+    if (!this.served.get(thread)) return undefined;
+    this.served.delete(thread);
+    this.taken.push(thread);
+    return [{ method: "thread/resume", params: { threadId: thread } }];
+  }
+  async restore(state: LogicState) {
+    this.restored = state;
+    for (const a of state.threads) this.served.set((a.params as { threadId: string }).threadId, true);
+  }
+  handleLine(line: string) {
+    super.handleLine(line);
+    const msg = JSON.parse(line) as { method?: string; params?: { threadId?: string } };
+    if (msg.method === "thread/start" && msg.params?.threadId) this.served.set(msg.params.threadId, true);
+  }
+}
+
+describe("the shim moves threads one at a time when the logic can", () => {
+  const line = (msg: object) => JSON.stringify(msg);
+  function perThread() {
+    const out: string[] = [];
+    const v1 = new ThreadLogic("v1");
+    const v2 = new ThreadLogic("v2");
+    let write1!: (line: string) => void;
+    let write2!: (line: string) => void;
+    const shim = new BridgeShim({
+      factory: (io) => ((write1 = (l: string) => io.write(l)), v1),
+      buildId: "one",
+      write: (l) => out.push(l),
+      load: async () => ({ LOGIC_CONTRACT, createLogic: (io) => ((write2 = (l: string) => io.write(l)), v2) }),
+      newest: () => announced,
+    });
+    shim.start({ ...START, dataDir: dir });
+    return { shim, v1, v2, out, write1: (l: string) => write1(l), write2: (l: string) => write2(l) };
+  }
+  it("starts the newer logic beside the older one, moves an idle thread at once and a busy one when it becomes idle, then closes the older logic", async () => {
+    const { shim, v1, v2 } = perThread();
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "a" } }));
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "b" } }));
+    v1.served.set("b", false);
+    announce("two");
+    expect(await shim.handover()).toBe("busy");
+    expect(v1.taken).toEqual(["a"]);
+    expect(v1.closed).toBe(false);
+    shim.handleLine(line({ method: "turn/start", params: { threadId: "a" } }));
+    shim.handleLine(line({ method: "turn/start", params: { threadId: "b" } }));
+    expect(v1.lines.map((l) => JSON.parse(l).params.threadId)).toEqual(["a", "b", "b"]);
+    expect(v2.lines.map((l) => JSON.parse(l).params.threadId)).toEqual(["a"]);
+    // b's run ends: it moves at its own idle moment
+    v1.served.set("b", true);
+    shim.handleLine(line({ method: "turn/steer", params: { threadId: "b" } }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(v1.taken).toEqual(["a", "b"]);
+    expect(v1.closed).toBe(true);
+    shim.handleLine(line({ method: "turn/start", params: { threadId: "b" } }));
+    expect(v2.lines.map((l) => JSON.parse(l).method)).toEqual(["turn/start", "turn/start"]);
+  });
+
+  it("sends a new thread to the newest logic and tags each logic's requests so the answers find their way back", async () => {
+    const { shim, v1, v2, out, write1, write2 } = perThread();
+    announce("two");
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "busy" } }));
+    v1.served.set("busy", false);
+    await shim.handover();
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "fresh" } }));
+    expect(v2.lines).toHaveLength(1);
+    write1(line({ jsonrpc: "2.0", id: "7", method: "item/tool/call", params: {} }));
+    write2(line({ jsonrpc: "2.0", id: "7", method: "item/tool/call", params: {} }));
+    expect(out.map((l) => JSON.parse(l).id)).toEqual(["0~7", "1~7"]);
+    shim.handleLine(line({ jsonrpc: "2.0", id: "1~7", result: { ok: 2 } }));
+    shim.handleLine(line({ jsonrpc: "2.0", id: "0~7", result: { ok: 1 } }));
+    expect(JSON.parse(v2.lines.at(-1)!)).toEqual({ jsonrpc: "2.0", id: "7", result: { ok: 2 } });
+    expect(JSON.parse(v1.lines.at(-1)!)).toEqual({ jsonrpc: "2.0", id: "7", result: { ok: 1 } });
+    // a response to a request answered by bb, from the logic that asked first, answers with the same id
+    write2(line({ jsonrpc: "2.0", id: "bb-9", result: {} }));
+    expect(JSON.parse(out.at(-1)!).id).toBe("bb-9");
+  });
+
+  it("holds the lines of a thread that is moving and gives them to the new logic in order", async () => {
+    const { shim, v1, v2 } = perThread();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "a" } }));
+    const take = v1.takeThread.bind(v1);
+    v1.takeThread = async (thread) => {
+      await gate;
+      return take(thread);
+    };
+    announce("two");
+    const swap = shim.handover();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    shim.handleLine(line({ method: "turn/start", params: { threadId: "a", n: 1 } }));
+    shim.handleLine(line({ method: "turn/start", params: { threadId: "a", n: 2 } }));
+    release();
+    await swap;
+    expect(v1.lines.map((l) => JSON.parse(l).method)).toEqual(["thread/start"]);
+    expect(v2.lines.map((l) => JSON.parse(l).params.n)).toEqual([1, 2]);
+  });
+
+  it("loads a build that was announced while the previous one was being loaded", async () => {
+    const out: string[] = [];
+    const v1 = new ThreadLogic("v1"),
+      v2 = new ThreadLogic("v2"),
+      v3 = new ThreadLogic("v3");
+    const shim = new BridgeShim({
+      factory: () => v1,
+      buildId: "one",
+      write: (l) => out.push(l),
+      load: async (module) => {
+        if (module.includes("two")) announce("three");
+        return { LOGIC_CONTRACT, createLogic: () => (module.includes("two") ? v2 : v3) };
+      },
+      newest: () => announced,
+    });
+    shim.start({ ...START, dataDir: dir });
+    announce("two");
+    await shim.handover();
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "fresh" } }));
+    expect(v3.served.has("fresh")).toBe(true);
+    expect(v2.served.has("fresh")).toBe(false);
+  });
+
+  it("tells only the logics older than the newest build, and only about a build still waiting", async () => {
+    const v1 = new ThreadLogic("v1");
+    const v2 = new ThreadLogic("v2");
+    const shim = new BridgeShim({
+      factory: () => v1,
+      buildId: "one",
+      write: () => {},
+      load: async () => ({ LOGIC_CONTRACT, createLogic: () => v2 }),
+      newest: () => announced,
+      busyMs: 20,
+    });
+    shim.start({ ...START, dataDir: dir });
+    shim.handleLine(line({ method: "thread/start", params: { threadId: "busy" } }));
+    v1.served.set("busy", false);
+    announce("two");
+    await shim.handover();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(v1.stale).toBe(1);
+    expect(v2.stale).toBe(0);
+  });
+
+  it("tells the threads that have not moved, once, that they move by themselves, never to send a message", async () => {
+    const out: string[] = [];
+    const v1 = new ThreadLogic("v1");
+    const shim = new BridgeShim({
+      factory: () => v1,
+      buildId: "one",
+      write: (l) => out.push(l),
+      load: async () => ({ LOGIC_CONTRACT, createLogic: () => new ThreadLogic("v2") }),
+      newest: () => announced,
+      busyMs: 20,
+    });
+    shim.start({ ...START, dataDir: dir });
+    v1.served.set("busy", false);
+    announce("two");
+    await shim.handover();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(v1.stale).toBe(1);
   });
 });

@@ -177,7 +177,14 @@ export type ModelEntry = z.infer<typeof modelList>["models"][number];
 export const commandList = z
   .object({
     commands: z.array(
-      z.object({ name: z.string(), description: z.string().optional(), argumentHint: z.string().optional() }).loose(),
+      z
+        .object({
+          name: z.string(),
+          description: z.string().optional(),
+          argumentHint: z.string().optional(),
+          sourceInfo: z.object({ path: z.string().optional() }).loose().optional(),
+        })
+        .loose(),
     ),
   })
   .loose();

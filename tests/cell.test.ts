@@ -1,8 +1,12 @@
+import { fileURLToPath } from "node:url";
+import { readSkillInfo, skillInfo } from "../src/skill-meta.js";
 // The cell card port, checked against the cases of prime's pa-tui tool_card/ipython/tests.rs and the TypeScript preview golden corpus.
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   cellView,
+  type SkillInfo,
+  prettyResult,
   askTitle,
   classifyCell,
   formatDuration,
@@ -489,5 +493,103 @@ describe("a cell that only asks the user a question", () => {
       label: { pending: "Asking you", completed: "Asked you" },
       title: "Database",
     });
+  });
+});
+
+describe("a call to a skill Prime loaded", () => {
+  const skills = ["codex-search", "brave-search", "attach-image", "goal"].map((name) => ({ name }));
+  const view = (code: string, result?: string) =>
+    cellView({ code, skills, status: "completed", details: { result }, text: result });
+  it("shows the skill's name and its first argument, with the result as indented JSON", () => {
+    const v = view(
+      `r = await codex_search.search("What changed in Astro?", freshness="pw")\nprint(r)`,
+      "{'answer': 'x', 'ok': True, 'n': None}",
+    );
+    expect(v.presentation.label).toEqual({ pending: "Codex Search", completed: "Codex Search" });
+    expect(v.presentation.title).toBe("\u00b7 What changed in Astro?");
+    expect(v.presentation.icon.glyph).toBe("Wrench");
+    expect(v.item).toMatchObject({ result: JSON.stringify({ answer: "x", ok: true, n: null }, null, 2) });
+  });
+  it("only re-indents: numbers and strings come out exactly as they went in", () => {
+    const raw = '{"a": 1.0, "big": 12345678901234567890, "e": 1e3, "s": "x, [y]: \\"z\\"", "list": [], "o": {}}';
+    expect(JSON.parse(prettyResult(raw))).toEqual(JSON.parse(raw));
+    expect(prettyResult(raw)).toContain('"a": 1.0,');
+    expect(prettyResult(raw)).toContain('"big": 12345678901234567890,');
+    expect(prettyResult(raw)).toContain('"e": 1e3,');
+    expect(prettyResult(raw)).toContain('"list": [],');
+    expect(prettyResult("{'n': 2.50, 'ok': True}")).toBe('{\n  "n": 2.50,\n  "ok": true\n}');
+  });
+  it("handles a skill that is itself the callable, and keeps a plain cell plain", () => {
+    expect(view(`print(await brave_search("glm pricing", count=10))`).presentation.title).toBe("\u00b7 glm pricing");
+    expect(view(`x = 1`).presentation.label.completed).toBe("Ran");
+    expect(cellView({ code: `await codex_search.search("q")`, status: "running" }).presentation.label.pending).toBe(
+      "Running",
+    );
+  });
+  it("is not fooled by a skill name inside a string, and leaves image attaching to its own row", () => {
+    expect(view(`print("codex_search(1)")`).presentation.label.completed).toBe("Ran");
+    expect(view(`attach_image("/tmp/a.png")`).presentation.suppress).toBe(true);
+  });
+});
+
+describe("a skill that declares its row kind", () => {
+  const search: SkillInfo = { name: "fixture-search", row: "web-search", queryArg: "query" };
+  const view = (code: string, skills: SkillInfo[], result = "answer text") =>
+    cellView({ code, skills, status: "completed", details: { result }, text: result });
+  it("becomes the native web search row, with the query by keyword or as the first argument", () => {
+    const byKeyword = view(`r = await fixture_search.run(limit=3, query="Astro release")\nprint(r)`, [search]);
+    expect(byKeyword.item).toEqual({ type: "webSearch", queries: ["Astro release"] });
+    expect(byKeyword.output).toBe("answer text");
+    expect(view(`await fixture_search("plain first")`, [{ name: "fixture-search", row: "web-search" }]).item).toEqual({
+      type: "webSearch",
+      queries: ["plain first"],
+    });
+  });
+  it("covers fetch, read and image kinds from the argument the skill names", () => {
+    expect(
+      view(`await fixture_search(url="https://a.dev/x")`, [{ name: "fixture-search", row: "web-fetch", urlArg: "url" }])
+        .item,
+    ).toEqual({
+      type: "webFetch",
+      url: "https://a.dev/x",
+      pattern: null,
+    });
+    expect(
+      view(`fixture_search(path="/tmp/a.txt")`, [{ name: "fixture-search", row: "file-read", pathArg: "path" }]).item,
+    ).toEqual({
+      type: "fileRead",
+      path: "/tmp/a.txt",
+    });
+    expect(view(`fixture_search("/tmp/a.png")`, [{ name: "fixture-search", row: "image-view" }]).item).toEqual({
+      type: "imageView",
+      path: "/tmp/a.png",
+    });
+  });
+  it("is the generic skill row when no row kind is declared, and keeps a failed call as a failed cell", () => {
+    expect(view(`await fixture_search("q")`, [{ name: "fixture-search" }]).item.type).toBe("tool");
+    expect(
+      cellView({ code: `await fixture_search("q")`, skills: [search], status: "failed", text: "boom" }).item.type,
+    ).toBe("tool");
+  });
+});
+
+describe("skill frontmatter", () => {
+  const fixture = readFileSync(new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url), "utf8");
+  it("reads the row kind and argument names from the metadata map and nothing else", () => {
+    expect(skillInfo("fixture-search", fixture)).toEqual({
+      name: "fixture-search",
+      row: "web-search",
+      queryArg: "query",
+    });
+    expect(skillInfo("x", "---\nname: x\nbb-row: web-search\n---\n")).toEqual({ name: "x" });
+    expect(skillInfo("x", "---\nmetadata:\n  bb-row: nonsense\n---\n")).toEqual({ name: "x" });
+    expect(skillInfo("x", undefined)).toEqual({ name: "x" });
+  });
+  it("reads the file the daemon names", async () => {
+    const path = fileURLToPath(new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url));
+    expect(await readSkillInfo("fixture-search", path)).toMatchObject({ row: "web-search" });
+    expect(await readSkillInfo("gone", "/nonexistent/SKILL.md")).toEqual({ name: "gone" });
+    expect(await readSkillInfo("dir", fileURLToPath(new URL("./fixtures", import.meta.url)))).toEqual({ name: "dir" });
+    expect(await readSkillInfo("none", undefined)).toEqual({ name: "none" });
   });
 });

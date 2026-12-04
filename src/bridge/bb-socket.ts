@@ -109,10 +109,11 @@ export const text = (result: BbResult): string => {
   if (result.isError) throw new Error(result.content);
   return result.content;
 };
-async function dispatch(h: BbHandlers, raw: unknown): Promise<unknown> {
+async function dispatch(h: BbHandlers, raw: unknown, beforeTools?: () => Promise<void>): Promise<unknown> {
   const { method, params = {} } = request(raw);
   switch (method) {
     case "tools":
+      await beforeTools?.();
       return h.tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
     case "notify":
       h.notify(String(params.text));
@@ -141,7 +142,8 @@ async function dispatch(h: BbHandlers, raw: unknown): Promise<unknown> {
   }
 }
 
-export function serveBb(path: string, handlers: BbHandlers): NetServer {
+/** `beforeTools` runs before a `tools` or `call` request is answered (a subagent waits there for bb to bind its thread). */
+export function serveBb(path: string, handlers: BbHandlers, beforeTools?: () => Promise<void>): NetServer {
   rmSync(path, { force: true });
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
@@ -163,7 +165,7 @@ export function serveBb(path: string, handlers: BbHandlers): NetServer {
         socket.end(JSON.stringify({ error: `invalid bb request: ${(error as Error).message}` }) + "\n");
         return;
       }
-      dispatch(handlers, raw).then(
+      dispatch(handlers, raw, beforeTools).then(
         (result) => socket.end(JSON.stringify({ result }) + "\n"),
         (error: Error) => socket.end(JSON.stringify({ error: error.message }) + "\n"),
       );

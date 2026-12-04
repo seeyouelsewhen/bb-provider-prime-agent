@@ -44,7 +44,7 @@ are not available for Prime threads.
 ## Docs
 
 [Install, upgrade, uninstall](docs/INSTALL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) ·
-[Compatibility](docs/COMPATIBILITY.md) · [How it works](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) ·
+[Compatibility](docs/COMPATIBILITY.md) · [Skill rows](docs/SKILL-ROWS.md) · [How it works](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) ·
 [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License

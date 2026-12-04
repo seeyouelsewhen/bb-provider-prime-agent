@@ -2,6 +2,15 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.9] - 2026-12-04
+
+- Subagents can use bb tools too: plans and tool rows land in the subagent's own thread, and questions go to the parent.
+- Skill calls show as one clean row with the skill's name and its first argument; results are indented, never rewritten.
+- A skill can declare a native bb row in its SKILL.md metadata (`bb-row: web-search`, `web-fetch`, `image-view`,
+  `file-read`), so a search skill shows as "Searched the web". See [docs/SKILL-ROWS.md](docs/SKILL-ROWS.md).
+- A plugin update now moves each thread to the new build at its own idle moment, without interrupting running work.
+- Docs: fixed `docs/ARCHITECTURE.md`, which was garbled in 0.2.8.
+
 ## [0.2.8] - 2026-12-04
 
 - Cleaner threads: messages between agents show as "From <name>" / "To <name>" rows with the text, background-task and

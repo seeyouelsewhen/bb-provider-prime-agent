@@ -26,6 +26,7 @@ import {
   type PromptInput,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { Server as NetServer } from "node:net";
+import { debug } from "./debug.js";
 import { decodePrimeBridgeRequest, type Request, type ThreadRequest } from "./commands.js";
 import { DaemonClient, DaemonError, log, socketCandidates, type Frame, type SessionEvent } from "./daemon-client.js";
 import { DaemonEventAdapter, childEvent, isRefineWorker, stateIsIdle, userText } from "./daemon-events.js";
@@ -47,22 +48,10 @@ import {
 } from "../daemon-schemas.js";
 import { PrimeEventTranslator } from "../delta-translation.js";
 import type { PrimeEvent } from "../events.js";
-import {
-  answerText,
-  bbFileChange,
-  formAnswers,
-  bbSocketPath,
-  bbToolClose,
-  bbToolOpen,
-  createInteractionRequester,
-  dropReportedDiffs,
-  serveBb,
-  text,
-  userForm,
-  userQuestion,
-  type BbResult,
-} from "./bb-socket.js";
+import { bbSocketPath, createInteractionRequester, dropReportedDiffs, serveBb, type BbResult } from "./bb-socket.js";
 import { registerBbSession } from "../bb-session-registry.js";
+import { bbHandlers, type ToolHost } from "./bb-handlers.js";
+import { readSkillInfo } from "../skill-meta.js";
 import { readPrimeSettings } from "../prime-settings.js";
 import { primeUsage } from "../usage.js";
 import { recentHistory } from "./recent-history.js";
@@ -80,6 +69,10 @@ import { LOGIC_CONTRACT, type BridgeLogic, type LogicFactory, type LogicState } 
 import { userBashCommand } from "../user-bash.js";
 import {
   attachChildThread,
+  childThreadStates,
+  drivenChildrenBusy,
+  releaseDrivenChildren,
+  takeChildThread,
   childLaunches,
   childRecordChanged,
   childRosterChanged,
@@ -112,6 +105,8 @@ interface Child extends Stream {
   note?: string;
 }
 interface Session extends Stream {
+  /** bb tool calls (ask_user, plan, ...) in flight for this session. */
+  bbCalls: number;
   /** While a run is open: a probe that notices a daemon that stopped answering without closing the socket. */
   claim: PrimeSessionClaim;
   applied: Applied;
@@ -242,6 +237,13 @@ function modelSelector(model: string): [string, string] {
     );
   }
 }
+const commandsOf = (rows: { name: string; description?: string | undefined; argumentHint?: string | undefined }[]) =>
+  rows.map((c) => ({
+    name: c.name,
+    description: c.description ?? "",
+    ...(c.argumentHint ? { inputHint: c.argumentHint } : {}),
+  }));
+
 /** The session-executed builtins (pa-types slash_commands.rs, `Session` execution): `get_commands` lists only templates and skills, but `prompt` runs these at admission. */
 const SESSION_COMMANDS = [
   {
@@ -267,7 +269,6 @@ export class PrimeBridge {
   private sessions = new Map<string, Session>();
   private busy = new Set<string>();
   /** bb calls from a kernel cell that are still waiting for their answer (a tool, a question to the user). */
-  private bbCalls = 0;
   /** The requests that set this bridge up, and the one that attached each thread, kept so a newer build can attach the same again. */
   private readonly setup = new Map<string, Request>();
   private initialized = false;
@@ -325,6 +326,13 @@ export class PrimeBridge {
     }, FACTS_DEBOUNCE_MS);
     timer.unref();
     this.factsPending.set(thread, timer);
+  }
+
+  forwardTool(call: Parameters<ToolCalls["forwardToolCall"]>[0]): Promise<BbResult> {
+    return this.toolCalls.forwardToolCall(call);
+  }
+  dropToolCalls(scope: object, reason: string): void {
+    this.toolCalls.resolvePendingToolCalls(scope as Session, reason);
   }
 
   /** `bb prime rebind`: bb binds the thread to this process with a hidden message, which the child thread answers by itself. */
@@ -687,16 +695,15 @@ export class PrimeBridge {
   }
 
   /** The daemon's slash commands for a session: the session builtins, prompt templates and `skill:<name>` expansions, which `prompt` expands at admission. */
-  private async commands(activeSessionId: string) {
+  private async commandRows(activeSessionId: string) {
     const { commands } = await this.daemon.request({ type: "get_commands", activeSessionId }).then(
       (reply) => commandList.parse(reply),
       () => ({ commands: [] }),
     );
-    return [...SESSION_COMMANDS, ...commands].map((c) => ({
-      name: c.name,
-      description: c.description ?? "",
-      ...(c.argumentHint ? { inputHint: c.argumentHint } : {}),
-    }));
+    return [...SESSION_COMMANDS.map((c): (typeof commands)[number] => c), ...commands];
+  }
+  private async commands(activeSessionId: string) {
+    return commandsOf(await this.commandRows(activeSessionId));
   }
 
   private async applyOptions(s: Session, options: BridgeExecutionOptions): Promise<void> {
@@ -1158,6 +1165,7 @@ export class PrimeBridge {
       edits: new Map(),
       echoes: [],
       steered: [],
+      bbCalls: 0,
     };
     s.unsubscribe = this.daemon.onSessionEvent((frame) => this.onEvent(s, s, frame));
     this.sessions.set(thread, s);
@@ -1167,112 +1175,39 @@ export class PrimeBridge {
   /** The kernel's `bb` module reaches this session over its socket, found through the registry file. */
   private serveTools(s: Session, tools: DynamicTool[]): void {
     const thread = s.claim.bbThreadId;
-    // A tool that came with its own presentation (label, icon, badge) keeps it on its rows.
-    const presentations = new Map(tools.flatMap((t) => (t.presentation ? [[t.name, t.presentation] as const] : [])));
-    let plans = 0,
-      calls = 0,
-      output = { cell: "", text: "" },
-      lastRun: string | undefined;
-    const currentRun = () => (lastRun = s.adapter.activeRun ?? lastRun);
-    const bbTool = async (
-      tool: string,
-      args: Record<string, unknown>,
-      run: () => Promise<BbResult>,
-    ): Promise<BbResult> => {
-      // Top-level, not nested under the cell: bb counts a tool row with rows under it as a subagent.
-      const key = { providerItemId: `bb:${++calls}` },
-        turn = s.adapter.activeRun;
-      this.enqueue(s, () => [bbToolOpen(key, tool, args, turn, presentations.get(tool))]);
-      this.bbCalls++;
-      const result = await run()
-        .catch((error: Error): BbResult => ({ content: error.message, isError: true }))
-        .finally(() => this.bbCalls--);
-      this.enqueue(s, () => [bbToolClose(key, tool, args, result, turn, presentations.get(tool))]);
-      return result;
+    const host: ToolHost = {
+      thread,
+      providerThreadId: s.claim.providerThreadId,
+      adapter: s.adapter,
+      edits: s.edits,
+      get bbCalls() {
+        return s.bbCalls;
+      },
+      set bbCalls(n: number) {
+        s.bbCalls = n;
+      },
+      push: (task) => this.enqueue(s, task),
+      emit: (events) => this.emit(s, s, events),
     };
-    s.tools = serveBb(s.registry.socket, {
-      tools,
-      call: (toolName, args) =>
-        bbTool(toolName, args, () =>
+    s.tools = serveBb(
+      s.registry.socket,
+      bbHandlers(host, tools, {
+        forward: (call) =>
           this.toolCalls.forwardToolCall({
-            toolName,
-            arguments: args,
+            ...call,
             providerThreadId: s.claim.providerThreadId,
             threadId: thread,
             scope: s,
           }),
-        ),
-      askUser: async (question, options, allowFreeText) => {
-        // A question that outlives the kernel's wait budget parks its cell; the answer is what lets that cell finish.
-        const cell = s.adapter.openCell;
-        const answer = await bbTool("AskUserQuestion", { question, ...(options ? { options } : {}) }, async () => ({
-          content: answerText(
-            await this.interactions.request({
-              providerThreadId: s.claim.providerThreadId,
-              threadId: thread,
-              turnId: null,
-              payload: userQuestion(question, options, allowFreeText),
-            }),
-          ),
-        })).then(text);
-        this.emit(s, s, s.adapter.cellFinished(cell));
-        return answer;
-      },
-      askForm: async (questions) => {
-        const cell = s.adapter.openCell;
-        const answers = await bbTool("AskUserQuestion", { questions: questions.map((q) => q.prompt) }, async () => ({
-          content: JSON.stringify(
-            formAnswers(
-              await this.interactions.request({
-                providerThreadId: s.claim.providerThreadId,
-                threadId: thread,
-                turnId: null,
-                payload: userForm(questions),
-              }),
-              questions,
-            ),
-          ),
-        })).then(text);
-        this.emit(s, s, s.adapter.cellFinished(cell));
-        return JSON.parse(answers) as Record<string, string | string[]>;
-      },
-      plan: (steps) => {
-        const providerTurnId = currentRun(),
-          key = { providerItemId: `plan:${++plans}` },
-          item = { type: "planSteps", steps } as const;
-        this.enqueue(s, () => [
-          { kind: "item.open", key, item, ...(providerTurnId ? { providerTurnId } : {}) },
-          { kind: "item.close", key, item, status: "completed", ...(providerTurnId ? { providerTurnId } : {}) },
-        ]);
-      },
-      notify: (text) => {
-        const cell = s.adapter.openCell,
-          providerTurnId = currentRun();
-        if (cell && providerTurnId)
-          this.enqueue(s, () => [
-            { kind: "item.progress", key: { providerItemId: cell }, message: text, flush: true, providerTurnId },
-          ]);
-      },
-      stream: (text) => {
-        const cell = s.adapter.openCell,
-          providerTurnId = currentRun();
-        if (!cell || !providerTurnId) return;
-        if (output.cell !== cell) output = { cell, text: "" };
-        const message = (output.text = (output.text + text).slice(-4000));
-        this.enqueue(s, () => [{ kind: "item.progress", key: { providerItemId: cell }, message, providerTurnId }]);
-      },
-      // An edit lands top-level in its turn's last known run: bb counts a row with nested rows as a subagent.
-      diff: (path, oldText, newText) => {
-        const cell = s.adapter.openCell,
-          turn = currentRun();
-        if (!turn) return;
-        if (cell) {
-          const key = `${cell}\n${path}`;
-          s.edits.set(key, (s.edits.get(key) ?? 0) + 1);
-        }
-        this.enqueue(s, () => bbFileChange({ providerItemId: `bb:${++calls}` }, path, oldText, newText, turn));
-      },
-    });
+        ask: (payload) =>
+          this.interactions.request({
+            providerThreadId: s.claim.providerThreadId,
+            threadId: thread,
+            turnId: null,
+            payload,
+          }),
+      }),
+    );
     s.unregister = registerBbSession(s.claim.providerThreadId, s.registry);
     s.tools.on("close", () => s.unregister());
   }
@@ -1309,12 +1244,16 @@ export class PrimeBridge {
         : []),
       ...this.openChildren(s, liveChildren, snapshot.lastEventSequence ?? 0),
     ]);
+    const rows = await this.commandRows(s.activeId);
+    const commands = commandsOf(rows);
+    // A skill says in its frontmatter how a call to it is shown; the file is read once per attach.
+    s.translator.skills = await Promise.all(
+      rows.flatMap((c) =>
+        c.name.startsWith("skill:") ? [readSkillInfo(c.name.slice("skill:".length), c.sourceInfo?.path)] : [],
+      ),
+    );
     this.deltas(s.claim.bbThreadId, [
-      {
-        kind: "extension.state",
-        extensionKind: "bb/provider-commands",
-        payload: { commands: await this.commands(s.activeId) },
-      },
+      { kind: "extension.state", extensionKind: "bb/provider-commands", payload: { commands } },
     ]);
     this.childThreadMisses.clear();
     void this.feed.attach(s).finally(() => void this.driveChildren(s));
@@ -1670,19 +1609,56 @@ export class PrimeBridge {
   }
 
   idle(): boolean {
-    if (!this.initialized || this.busy.size || this.bbCalls || this.interactions.pending()) return false;
-    for (const s of this.sessions.values())
-      if (
-        s.adapter.activeRun ||
-        s.adapter.pendingEnd ||
-        s.hold?.length ||
-        s.buffered?.length ||
-        s.shown ||
-        s.echoes.length ||
-        s.recovering
-      )
-        return false;
-    return true;
+    if (!this.initialized || this.busy.size || this.interactions.pending()) return false;
+    return [...this.sessions.values()].every((s) => this.sessionIdle(s));
+  }
+  private sessionIdle(s: Session): boolean {
+    return !(
+      s.bbCalls ||
+      s.translator.backgroundOpen ||
+      s.adapter.activeRun ||
+      s.adapter.pendingEnd ||
+      s.hold?.length ||
+      s.buffered?.length ||
+      s.shown ||
+      s.echoes.length ||
+      s.recovering
+    );
+  }
+  /** The threads this logic serves and whether each can move to a newer build now: a thread's own idle moment, not the process's. */
+  threads(): { thread: string; idle: boolean }[] {
+    if (!this.initialized) return [];
+    return [
+      ...[...this.sessions.values()].map((s) => ({
+        thread: s.claim.bbThreadId,
+        idle:
+          !this.busy.has(s.claim.bbThreadId) &&
+          this.sessionIdle(s) &&
+          !drivenChildrenBusy(s.claim.providerThreadId) &&
+          s.launch !== undefined,
+      })),
+      ...childThreadStates(this),
+    ];
+  }
+  /** Lets one idle thread go (detach only) and says how to attach it again; its driven subagent threads go with it, the newer logic drives them again. */
+  async takeThread(thread: string): Promise<{ method: string; params: unknown }[] | undefined> {
+    const s = this.sessions.get(thread);
+    if (!s) return takeChildThread(this, thread);
+    const held = this.busy.has(thread)
+      ? "busy"
+      : !this.sessionIdle(s)
+        ? "session"
+        : drivenChildrenBusy(s.claim.providerThreadId)
+          ? "driven children"
+          : !s.launch
+            ? "no launch"
+            : undefined;
+    debug(`takeThread ${thread}: ${held ? `kept (${held})` : "moved"}`);
+    if (held || !s.launch) return undefined;
+    const launch = s.launch;
+    await releaseDrivenChildren(this, s.claim.providerThreadId);
+    await this.release(s);
+    return [launch];
   }
 
   /** What a newer build needs to attach the same threads: the setup requests and one thread/resume per thread. */
@@ -1739,7 +1715,7 @@ const BB_CLI = join(homedir(), ".bb", "bin", "bb");
 const SHOW_TIMEOUT_MS = 10_000;
 const LOST_LINK_NOTICE = "bb lost the link to this session. Send a message to reconnect.";
 const STALE_BUILD_NOTICE =
-  "This thread runs an older Prime plugin build. Send a message in bb and it moves to the current build.";
+  "This thread runs an older Prime plugin build. It moves to the current build by itself the next time it is idle.";
 function runBb(args: string[], stdin = "", timeoutMs?: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const cli = spawn(existsSync(BB_CLI) ? BB_CLI : "bb", args, {
@@ -1846,6 +1822,8 @@ export function createPrimeLogic(
       if (context.handover) return;
     },
     idle: () => bridge.idle(),
+    threads: () => bridge.threads(),
+    takeThread: (thread) => bridge.takeThread(thread),
     state: () => bridge.state(),
     restore: (state) => bridge.restore(state),
     warnStale: () => bridge.warnStale(),

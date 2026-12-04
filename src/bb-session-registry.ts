@@ -1,5 +1,5 @@
 // Which bb thread each Prime session is registered for: the `bb` kernel module finds its bridge socket here.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +14,10 @@ export interface BbSession {
 export function registerBbSession(sessionId: string, entry: BbSession): () => void {
   mkdirSync(SESSIONS_DIR, { recursive: true });
   const path = join(SESSIONS_DIR, `${sessionId}.json`);
-  writeFileSync(path, JSON.stringify(entry));
-  return () => rmSync(path, { force: true });
+  const written = JSON.stringify(entry);
+  writeFileSync(path, written);
+  // A later attach of the same session may have written its own entry by the time this one is let go.
+  return () => {
+    if (existsSync(path) && readFileSync(path, "utf8") === written) rmSync(path, { force: true });
+  };
 }

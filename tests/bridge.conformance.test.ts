@@ -77,6 +77,8 @@ interface Fake {
   listed: Record<string, unknown>[];
   /** get_available_models answers an empty catalog: what a daemon with no signed-in provider looks like. */
   noModels: boolean;
+  /** Extra `get_commands` rows (skills with a source path). */
+  skillRows?: Record<string, unknown>[];
   /** Transcript messages the attach snapshot carries. */
   history?: unknown[];
   /** The subagents `get_rlm_children` lists, and the roster rows the daemon pushes. */
@@ -208,7 +210,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
       case "list":
         return { sessions: fake.listed };
       case "get_commands":
-        return { commands: recorded("get_commands").commands.slice(0, 2) };
+        return { commands: [...recorded("get_commands").commands.slice(0, 2), ...(fake.skillRows ?? [])] };
       case "get_available_models":
         return fake.noModels ? { models: [] } : recorded("get_available_models");
       case "get_state":
@@ -696,6 +698,31 @@ describe("bridge conformance", () => {
       clientRequestId: "creq_aaaaaaaaae",
       providerTurnId: "run:creq_aaaaaaaaad",
     });
+  });
+
+  it("a cell that calls a skill declaring a row kind opens as that native row, from the SKILL.md the daemon names", async () => {
+    fake.skillRows = [
+      {
+        name: "skill:fixture-search",
+        source: "skill",
+        description: "fixture",
+        sourceInfo: { path: new URL("./fixtures/skills/fixture-search/SKILL.md", import.meta.url).pathname },
+      },
+    ];
+    await bridge.request("thread/start", start("thr_skill"));
+    await bridge.request("turn/start", turn("thr_skill", "creq_aaaaaaaaas", "go"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(
+      frame("act-1", 2, {
+        type: "tool_execution_start",
+        toolCallId: "call-s",
+        toolName: "python_repl",
+        args: { code: 'r = await fixture_search.run(query="Astro release")' },
+      }),
+    );
+    await bridge.settled((d) => d.kind === "item.open" && d.item.type === "webSearch");
+    const opened = deltas(bridge.outbound).find((d) => d.kind === "item.open" && d.item.type === "webSearch");
+    expect(opened).toMatchObject({ item: { type: "webSearch", queries: ["Astro release"] } });
   });
 
   it("thread/backgroundTask/stop on a cell task aborts the background cell and keeps the thread attached", async () => {
@@ -1398,7 +1425,7 @@ describe("bridge conformance", () => {
     await bridge.settled((d) => d.kind === "item.open" && "key" in d && d.key.providerItemId === "c1");
     fake.commands.length = 0;
     const base = { threadId: "thr_adopted", providerThreadId: SESSION };
-    await bridge.request("thread/name/set", { ...base, title: "manifold" });
+    await bridge.request("thread/name/set", { ...base, title: "notes app" });
     bridge.control.live = false;
     await bridge.request("thread/stop", { ...base, intent: "interrupt", activeTurnId: "attach:0/run" });
     await bridge.request("thread/archive", base);
@@ -1736,6 +1763,34 @@ describe("bridge conformance", () => {
     fake.push(frame("act-1", 2, { type: "agent_end" }));
     await bridge.settled((d) => d.kind === "turn.boundary");
     expect(types(fake)).toContain("get_state");
+  });
+
+  it("a thread moves to a newer build at its own idle moment: busy while its run lasts, then taken (detached) with the request that attaches it again", async () => {
+    await bridge.request("thread/start", start("thr_move1"));
+    expect(bridge.logic.threads?.()).toEqual([{ thread: "thr_move1", idle: true }]);
+    await bridge.request("turn/start", turn("thr_move1", "creq_aaaaaaaaaw", "work"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(
+      frame("act-1", 2, {
+        type: "tool_execution_start",
+        toolCallId: "c1",
+        toolName: "python_repl",
+        args: { code: "1" },
+      }),
+    );
+    await bridge.settled((d) => d.kind === "item.open" && "key" in d && d.key.providerItemId === "c1");
+    expect(bridge.logic.threads?.()).toEqual([{ thread: "thr_move1", idle: false }]);
+    expect(await bridge.logic.takeThread?.("thr_move1")).toBeUndefined();
+    fake.push(frame("act-1", 3, { type: "tool_execution_end", toolCallId: "c1", result: { content: [] } }));
+    fake.push(frame("act-1", 4, { type: "agent_end" }));
+    await bridge.until(() => bridge.logic.threads?.()[0]?.idle === true);
+    const taken = await bridge.logic.takeThread?.("thr_move1");
+    expect(taken).toMatchObject([
+      { method: "thread/resume", params: { threadId: "thr_move1", providerThreadId: SESSION } },
+    ]);
+    expect(bridge.logic.threads?.()).toEqual([]);
+    expect(types(fake)).toContain("detach");
+    expect(types(fake)).not.toContain("kill");
   });
 
   it("the worker that applies a harness refinement gets no card and no thread", async () => {

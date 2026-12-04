@@ -38,6 +38,13 @@ export interface BridgeLogic {
   state(): LogicState;
   /** Attach again what the previous logic had attached, as bb's own thread/resume would. */
   restore(state: LogicState): Promise<void>;
+  /**
+   * Optional, for a shim that moves threads one at a time: the bb threads this logic serves and whether each is idle (no run, request,
+   * queued echo or held history). A logic without these is swapped whole, when the whole process is idle.
+   */
+  threads?(): { thread: string; idle: boolean }[];
+  /** Let go of one idle thread (detach only) and hand back the requests that attach it again; `undefined` when it is not idle (any more) or not here. */
+  takeThread?(thread: string): Promise<Attachment[] | undefined>;
   /** The shim could not move to a newer build: say so in every thread this logic serves. Optional. */
   warnStale?(): void;
   /** Let go of every session (detach only) and of the daemon connection. The process stays. */
