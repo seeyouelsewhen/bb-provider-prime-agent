@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this plugin. Versions follow `version` in `package.json`.
+
+## [0.1.0] - Unreleased
+
+First public release, for bb 0.51 and Prime Agent 0.10.7.
+
+- Run Prime Agent in bb threads: messages, reasoning, Python cells, file changes, images, cost and a context meter.
+- Checkpoint forks, message edits, compaction, rename and archive; Prime's models, reasoning levels and service tiers.
+- Subagent cards on the parent thread, and a thread of their own for each subagent: message it, Stop its turn, or cancel it.
+- Goal card, quota notice, `!cmd` shell commands, and background tasks with Stop.
+- Prime sessions page: every session on the machine, with search, row actions and Open in bb. Opening a session you
+  started elsewhere never stops or changes it.
+- Prime's skills and prompt templates on bb's Skills page.
+- Settings > Prime Agent for auto-compaction and auto-retry.
+- Account usage limits on the provider page.
+- The `bb` Python module for Prime (`ask_user`, `call`, `tools`, `notify`) and the `bb prime` CLI.

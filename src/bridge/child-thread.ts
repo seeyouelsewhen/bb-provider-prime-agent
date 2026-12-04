@@ -1,0 +1,401 @@
+// A bb thread bound to an existing Prime subagent session. The session belongs to its parent: it is never created, renamed,
+// cancelled or deleted from here, and input reaches the child only once the parent's record for it has settled.
+import { z } from "zod";
+import { usageBaseline } from "./usage-baseline.js";
+import { isRestartResume, RESTART_RESUME_NOTICE } from "./restart-resume.js";
+import { recentHistory } from "./recent-history.js";
+import { taskText, userText } from "./daemon-events.js";
+import type { PromptInput, ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import type { ThreadRequest } from "./commands.js";
+import { DaemonClient, DaemonError, log } from "./daemon-client.js";
+import { promptParts } from "./prompt-parts.js";
+import { stopBackgroundTask } from "./background-task.js";
+import { DaemonEventAdapter } from "./daemon-events.js";
+import { attachInfo, childList } from "../daemon-schemas.js";
+import { PrimeEventTranslator } from "../delta-translation.js";
+import type { PrimeEvent } from "../events.js";
+
+export const ATTACH_SESSION_ENV = "PRIME_ATTACH_SESSION_ID";
+/** What the bridge lends to a child thread: its daemon connection, its two outbound channels and the image dir. */
+export interface BridgeInternals {
+  daemon: DaemonClient;
+  /** The roster says this subagent still owes its parent work. */
+  working(childId: string): boolean;
+  /** Whether the bb thread is still open and no server move is stopping it: tells the Stop button from archive, delete and server move. */
+  isLive(thread: string): Promise<"live" | "gone" | "unknown">;
+  imageDir: string;
+  notify(method: string, params: unknown): void;
+  deltas(threadId: string, deltas: ThreadDelta[]): void;
+}
+interface ChildThread {
+  thread: string;
+  activeId: string;
+  sessionId: string;
+  parent: string;
+  childId: string;
+  adapter: DaemonEventAdapter;
+  translator: PrimeEventTranslator;
+  snapshot?: z.infer<typeof attachInfo>["snapshot"];
+  /** A turn opened for a subagent that is idle but still owes its parent work (waiting on a background cell, or a wake): bb shows it as running until the parent's record settles. */
+  waiting?: string;
+  /** The thread has been held open for an owing subagent and the roster has not yet said it settled. */
+  parked?: boolean;
+  /** Attached by the parent's bridge on its own, not because bb opened the thread. */
+  driven?: boolean;
+  /** The thread/resume that attaches this thread again (for a newer build of the bridge to replay). */
+  launch?: { method: "thread/resume"; params: unknown };
+  /** The parent's record of this subagent says running (the daemon's own rule for owing work, which counts background cells the roster does not show). */
+  recordRunning?: boolean;
+  /** A turn opened for a sent message whose agent_start has not arrived yet. */
+  pendingRun?: string;
+  unsubscribe(): void;
+}
+const childState = z
+  .object({ sessionId: z.string().min(1), parentSessionId: z.string().min(1), rlmChildId: z.string().min(1) })
+  .loose();
+
+const threads = new Map<string, ChildThread>();
+/** How long a run end waits for the next run of a steer to start. */
+const RUN_END_GRACE_MS = 400;
+
+/** Handles a request for a child thread; `undefined` when the request belongs to an ordinary thread. */
+export function attachChildThread(bridge: BridgeInternals, request: ThreadRequest): Promise<unknown> | undefined {
+  const thread = request.params.threadId;
+  if (request.method === "thread/start" || request.method === "thread/resume") {
+    const marker = request.params.options.envVars?.[ATTACH_SESSION_ENV];
+    if (!marker) return undefined;
+    // A thread the parent's bridge has been driving is taken over by bb's own attach.
+    const driven = threads.get(thread);
+    if (driven?.driven) void release(bridge, driven);
+    else if (driven) throw new DaemonError("already_attached");
+    const attached =
+      request.method === "thread/resume"
+        ? attach(bridge, thread, request.params.providerThreadId, "resume")
+        : attach(bridge, thread, marker, "bind");
+    return attached.then((result) => {
+      const c = threads.get(thread);
+      if (c)
+        c.launch = {
+          method: "thread/resume",
+          params: { ...(request.params as object), providerThreadId: c.sessionId },
+        };
+      return result;
+    });
+  }
+  const c = threads.get(thread);
+  if (!c) return undefined;
+  if (request.method === "thread/fork" || request.method === "thread/unarchive" || request.method === "thread/name/set")
+    return Promise.resolve({});
+  if (request.method === "thread/archive") return release(bridge, c).then(() => ({}));
+  if (request.method === "thread/discard") return discard(bridge, c);
+  if (request.params.providerThreadId !== c.sessionId) throw new DaemonError("session_not_attached");
+  if (request.method === "thread/backgroundTask/stop")
+    return stopBackgroundTask(bridge.daemon, c.activeId, request.params.familyId).then(() => ({}));
+  if (request.method === "thread/stop") return stop(bridge, c, request.params);
+  if (
+    request.method === "turn/steer" &&
+    ![c.adapter.activeRun, c.waiting, c.pendingRun].includes(request.params.expectedTurnId)
+  )
+    throw new DaemonError("stale_turn", "the turn being steered is no longer active");
+  return turn(bridge, c, request.params.input, request.params.clientRequestId).then(() => ({ threadId: thread }));
+}
+
+/** `bind`: a spawned thread keeps the snapshot for its first turn/start (bb's spawn marker); a resumed thread hydrates at once. */
+async function attach(
+  bridge: BridgeInternals,
+  thread: string,
+  selector: string,
+  mode: "bind" | "resume" | "drive",
+): Promise<unknown> {
+  const info = attachInfo.parse(
+    await bridge.daemon.request({
+      type: "attach",
+      activeSessionId: selector,
+      capabilities: ["attach_snapshot", "event_sequence"],
+    }),
+  );
+  const state = childState.parse(
+    await bridge.daemon.request({ type: "get_state", activeSessionId: info.activeSessionId }),
+  );
+  const c: ChildThread = {
+    thread,
+    activeId: info.activeSessionId,
+    sessionId: state.sessionId,
+    parent: state.parentSessionId,
+    childId: state.rlmChildId,
+    // A steer ends the run and starts the next at once: bb keeps it one turn.
+    adapter: Object.assign(new DaemonEventAdapter(), { holdRunEnd: true }),
+    translator: new PrimeEventTranslator(undefined, bridge.imageDir),
+    unsubscribe: () => {},
+  };
+  if (mode === "bind") c.snapshot = info.snapshot;
+  const onEvent = bridge.daemon.onSessionEvent((frame) => {
+    if (frame.activeSessionId !== c.activeId) return;
+    if (c.waiting && frame.event.type === "agent_start") endWaiting(bridge, c);
+    emit(bridge, c, c.adapter.apply(frame));
+    if (c.adapter.pendingEnd)
+      setTimeout(() => {
+        emit(bridge, c, c.adapter.flushEnd());
+        rewait(bridge, c, frame.meta.sequence);
+      }, RUN_END_GRACE_MS).unref();
+    if (c.adapter.activeRun) c.pendingRun = undefined;
+    rewait(bridge, c, frame.meta.sequence);
+  });
+  const onFrame = bridge.daemon.onFrame((frame) => {
+    if (frame.type === "session_binding" && frame.previousActiveSessionId === c.activeId)
+      c.activeId = String(frame.activeSessionId);
+    else if (frame.type === "session_closed" && frame.activeSessionId === c.activeId) emit(bridge, c, interrupt(c));
+  });
+  c.unsubscribe = () => {
+    onEvent();
+    onFrame();
+  };
+  if (mode === "drive") c.driven = true;
+  bridge.daemon.hold(c.activeId);
+  threads.set(thread, c);
+  bridge.notify("thread/identity", { threadId: thread, providerThreadId: c.sessionId, sessionRestorable: false });
+  bridge.deltas(thread, [{ kind: "session.reset" }]);
+  emit(bridge, c, await usageBaseline(bridge.daemon, c.activeId));
+  if (mode === "resume")
+    emit(bridge, c, c.adapter.hydrate(info.snapshot.state, `attach:${info.snapshot.lastEventSequence ?? 0}`));
+  if (mode === "drive") {
+    c.adapter.speaker = "Parent";
+    c.adapter.skipUnfinished = info.snapshot.state.isStreaming === true;
+    await show(bridge, c, info.snapshot);
+  }
+  log(`thread ${thread} attached to subagent ${c.childId} (${c.sessionId}) of ${c.parent}`);
+  return { providerThreadId: c.sessionId, sessionRestorable: false };
+}
+
+/** A run of its own (a wake, a message) ended while the subagent still owes its parent work: the thread goes back to waiting. */
+function rewait(bridge: BridgeInternals, c: ChildThread, seq: number): void {
+  if (c.adapter.activeRun) return;
+  if (c.parked && !c.waiting && !c.pendingRun && (c.recordRunning || bridge.working(c.childId)))
+    startWaiting(bridge, c, seq);
+  else releaseSettledDriven(bridge);
+}
+
+function startWaiting(bridge: BridgeInternals, c: ChildThread, seq: number): void {
+  c.parked = true;
+  c.waiting = `waiting:${seq}`;
+  emit(bridge, c, [{ type: "run.started", runHandle: c.waiting }]);
+}
+/** `settled`: the subagent no longer owes work, so the thread stops waiting for good; otherwise a wake's own run replaces the waiting turn for now. */
+function endWaiting(bridge: BridgeInternals, c: ChildThread, settled = false): void {
+  if (settled) c.parked = false;
+  if (!c.waiting) return;
+  emit(bridge, c, [{ type: "run.completed", runHandle: c.waiting, status: "completed" }]);
+  c.waiting = undefined;
+}
+/** The parent's record for a subagent changed: a thread held open for a subagent that is only waiting closes when the record says it is no longer running. */
+export function childRecordChanged(bridge: BridgeInternals, childId: string, status: string): void {
+  for (const c of threads.values()) {
+    if (c.childId !== childId) continue;
+    c.recordRunning = status === "running";
+    if (!c.recordRunning && !bridge.working(childId)) endWaiting(bridge, c, true);
+  }
+  releaseSettledDriven(bridge);
+}
+
+/** The roster changed: a subagent thread held open as waiting closes once its subagent no longer owes work. */
+export function childRosterChanged(bridge: BridgeInternals): void {
+  for (const c of threads.values())
+    if (c.parked && !c.recordRunning && !bridge.working(c.childId)) endWaiting(bridge, c, true);
+  releaseSettledDriven(bridge);
+}
+
+function emit(bridge: BridgeInternals, c: ChildThread, events: PrimeEvent[]): void {
+  bridge.deltas(
+    c.thread,
+    events.flatMap((e) => c.translator.translate(e)),
+  );
+}
+function interrupt(c: ChildThread): PrimeEvent[] {
+  const events = c.adapter.interrupt();
+  if (c.waiting) events.push({ type: "run.completed", runHandle: c.waiting, status: "interrupted" });
+  c.waiting = undefined;
+  if (c.pendingRun) events.push({ type: "run.completed", runHandle: c.pendingRun, status: "interrupted" });
+  c.pendingRun = undefined;
+  return events;
+}
+
+/** What the subagent has done so far, with the tasks it was given as quotes (a message sent to this thread would reach the daemon); a run in progress follows it live, an owing idle subagent shows as waiting. */
+async function show(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  snapshot: z.infer<typeof attachInfo>["snapshot"],
+): Promise<void> {
+  const seq = snapshot.lastEventSequence ?? 0;
+  const streaming = snapshot.state.isStreaming === true;
+  const { messages } = recentHistory(snapshot.messages ?? [], streaming);
+  const segments = c.adapter.segments(messages, `history:${seq}`);
+  emit(bridge, c, c.adapter.quoted(segments));
+  const record = childList
+    .parse(await bridge.daemon.request({ type: "get_rlm_children", activeSessionId: c.parent }))
+    .children.find((k) => k.id === c.childId);
+  c.recordRunning = record?.status === "running";
+  c.parked = c.recordRunning || bridge.working(c.childId);
+  if (streaming) {
+    const asked = (snapshot.messages ?? []).findLast((m) => m.role === "user" || taskText(m));
+    const task = asked ? (asked.role === "user" ? userText(asked) : taskText(asked)) : "";
+    if (task && !segments.some((s) => s.prompt === task))
+      emit(bridge, c, c.adapter.quoted([{ run: `task:${seq}`, prompt: task, events: [] }]));
+    emit(bridge, c, [
+      ...c.adapter.hydrate(snapshot.state, `attach:${seq}`),
+      ...c.adapter.inFlight(snapshot.messages ?? [], `attach:${seq}`),
+    ]);
+  } else if (c.parked) startWaiting(bridge, c, seq);
+}
+
+/**
+ * bb's first turn/start (the spawn marker) binds to the child's work so far and never reaches the daemon.
+ * Later turns are the parent's voice, delivered only once the parent's record has settled.
+ */
+async function turn(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  input: PromptInput[],
+  clientRequestId: string,
+): Promise<void> {
+  const snapshot = c.snapshot;
+  if (snapshot) {
+    c.snapshot = undefined;
+    const marker = `marker:${snapshot.lastEventSequence ?? 0}`;
+    c.adapter.speaker = "Parent";
+    c.adapter.skipUnfinished = snapshot.state.isStreaming === true;
+    emit(bridge, c, [{ type: "run.started", runHandle: marker }]);
+    bridge.deltas(c.thread, [c.translator.accept(clientRequestId, marker)]);
+    emit(bridge, c, [{ type: "run.completed", runHandle: marker, status: "completed" }]);
+    await show(bridge, c, snapshot);
+    return;
+  }
+  const { text, images } = await promptParts(input);
+  if (!text.trim() && !images.length) throw new DaemonError("empty_input");
+  if (isRestartResume(input)) return refuse(bridge, c, clientRequestId, RESTART_RESUME_NOTICE);
+  await bridge.daemon.request({ type: "attach", activeSessionId: c.activeId, capabilities: ["event_sequence"] });
+  // The turn the thread shows while the subagent is idle but owes work ends; the message opens its own.
+  if (c.waiting) endWaiting(bridge, c);
+  const runHandle = `run:${clientRequestId}`;
+  const running = c.adapter.activeRun !== undefined;
+  if (!running) c.adapter.expectRun(runHandle);
+  // The same path as `prime-agent send`: the subagent gets the message from the daemon client (the owner), not from its parent, and a running
+  // cell is not aborted. Images only travel with a prompt or steer command.
+  await bridge.daemon.request(
+    images.length
+      ? running
+        ? { type: "steer", activeSessionId: c.activeId, message: text, images }
+        : { type: "prompt", activeSessionId: c.activeId, message: text, images, streamingBehavior: "followUp" }
+      : {
+          type: "send_message",
+          targetActiveSessionId: c.activeId,
+          message: text,
+          deliveryMode: running ? "steer" : "follow_up",
+        },
+  );
+  if (!running && !c.adapter.activeRun) {
+    c.pendingRun = runHandle;
+    emit(bridge, c, [{ type: "run.started", runHandle }]);
+  }
+  bridge.deltas(c.thread, [c.translator.accept(clientRequestId, c.adapter.activeRun ?? runHandle)]);
+}
+
+/** A turn the bridge answers alone, with a notice: accepted, explained, completed. */
+function refuse(bridge: BridgeInternals, c: ChildThread, clientRequestId: string, text: string): void {
+  const active = c.adapter.activeRun,
+    runHandle = active ?? `refused:${clientRequestId}`,
+    itemId = `refused:${clientRequestId}`;
+  if (!active) emit(bridge, c, [{ type: "run.started", runHandle }]);
+  bridge.deltas(c.thread, [c.translator.accept(clientRequestId, runHandle)]);
+  emit(bridge, c, [
+    { type: "message.open", runHandle, itemId, channel: "text" },
+    { type: "message.close", runHandle, itemId, channel: "text", text },
+    ...(active ? [] : [{ type: "run.completed", runHandle, status: "completed" } as const]),
+  ]);
+}
+
+/**
+ * The Stop button interrupts the subagent's current turn, as in any Prime thread. bb also stops a thread it archives or deletes, and every
+ * thread of a server it moves, with the same request, so the subagent is touched only while the bb thread is still open and no move is
+ * under way; archive, delete, restart, reload and server move only let go of it, and never cancel or delete it. bb forgets the thread on
+ * the provider after a stop, so the bridge lets go; the next message attaches it again.
+ */
+async function stop(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  params: { intent: string; activeTurnId: string | null },
+): Promise<unknown> {
+  const interruptRequested = params.intent === "interrupt";
+  const live = interruptRequested ? await bridge.isLive(c.thread) : "gone";
+  try {
+    if (interruptRequested && live === "live") {
+      if (c.adapter.activeRun) {
+        const { isCompacting } = z
+          .object({ isCompacting: z.boolean().optional() })
+          .loose()
+          .parse(await bridge.daemon.request({ type: "get_connection_state", activeSessionId: c.activeId }));
+        await bridge.daemon.request({ type: isCompacting ? "abort_compaction" : "abort", activeSessionId: c.activeId });
+        await bridge.daemon
+          .request({ type: "wait_for_idle", activeSessionId: c.activeId, timeoutMs: 5000 })
+          .catch(() => {});
+        await bridge.daemon.request({ type: "resume_queue", activeSessionId: c.activeId }).catch(() => {});
+      }
+      bridge.deltas(c.thread, [
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: "bb stopped following this subagent. Send a message to follow it again.",
+        },
+      ]);
+    } else if (interruptRequested && live === "unknown")
+      bridge.deltas(c.thread, [
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: "Could not check whether this thread is still open, so the subagent was not stopped.",
+        },
+      ]);
+    return { ok: true };
+  } finally {
+    await release(bridge, c);
+  }
+}
+
+async function discard(bridge: BridgeInternals, c: ChildThread): Promise<unknown> {
+  await release(bridge, c);
+  return {};
+}
+
+async function release(bridge: BridgeInternals, c: ChildThread): Promise<void> {
+  c.unsubscribe();
+  threads.delete(c.thread);
+  emit(bridge, c, interrupt(c));
+  await bridge.daemon.drop(c.activeId);
+}
+
+/** Whether a thread of this subagent is attached now. */
+export const hasChildThread = (childId: string): boolean => [...threads.values()].some((c) => c.childId === childId);
+
+/**
+ * The parent's bridge shows a working subagent in the bb thread that already exists for it, though bb has not opened that thread:
+ * its history, then its runs live, or a waiting turn while it owes work. The thread is let go once the subagent settles.
+ */
+export async function driveChildThread(bridge: BridgeInternals, thread: string, sessionId: string): Promise<void> {
+  if (threads.has(thread)) return;
+  await attach(bridge, thread, sessionId, "drive");
+}
+
+/** Lets go of the driven threads of subagents that no longer owe work and have no run in progress. */
+export function releaseSettledDriven(bridge: BridgeInternals): void {
+  for (const c of threads.values())
+    if (c.driven && !c.parked && !c.waiting && !c.adapter.activeRun) void release(bridge, c);
+}
+
+/** The thread/resume of every child thread bb opened here (driven ones are found again by the parent). */
+export function childLaunches(): { method: string; params: unknown }[] {
+  return [...threads.values()].flatMap((c) => (c.launch && !c.driven ? [c.launch] : []));
+}
+
+/** Lets go of every child thread: detach only. */
+export async function releaseChildThreads(bridge: BridgeInternals): Promise<void> {
+  await Promise.all([...threads.values()].map((c) => release(bridge, c)));
+}

@@ -1,0 +1,103 @@
+# Architecture
+
+This is for people who want to change the plugin. To use it, read the [README](../README.md).
+
+## The big picture
+
+bb talks to agents through provider plugins. Prime Agent runs a daemon on the machine (one Unix socket, JSON lines) that
+its own terminal UI uses too. This plugin sits between the two: it turns bb's provider requests into daemon commands, and
+the daemon's session events into bb timeline updates. It never changes Prime Agent; everything goes through the daemon's
+client commands, its session events, and files a plugin may write.
+
+```text
+bb app  <->  bb server (server.ts)  <->  bb host daemon (src/host.ts)
+                                            |  provider bridge, one process per thread environment
+                                            v  JSON lines over a Unix socket
+                                      prime-agent daemon  ->  one worker per session
+```
+
+## Code map
+
+**Entry points** (listed in `package.json` under `bb`):
+
+- `server.ts` runs in the bb server. It registers the `prime` provider, the app RPC calls, the `bb prime` CLI, the usage
+  source, and the spawner that gives each subagent its own bb thread.
+- `src/host.ts` runs in bb's host daemon on the machine. It installs the `bb` Python skill into `~/.agents/skills/bb`,
+  answers host calls (sessions roster, snapshots, goal, heartbeat and harness actions, settings) and exports the bridge.
+- `src/bridge/bridge.ts` is the provider bridge: bb's bridge JSON-RPC on one side, `DaemonClient`
+  (`src/bridge/daemon-client.ts`) on the other.
+- `app.tsx` is the UI in the bb app. Its components live in `src/ui/`.
+
+**The event pipeline.** `DaemonEventAdapter` (`src/bridge/daemon-events.ts`) turns daemon frames into `PrimeEvent`s;
+`PrimeEventTranslator` (`src/delta-translation.ts`) turns those into bb thread deltas. One adapter and one translator per
+attached session, and every delta of a session leaves through one serialized queue.
+
+**Session state shown outside the transcript.** `src/bridge/projection.ts` keeps small "slices" of daemon state (link,
+usage, heartbeats, harness, goal, quota) and pushes them to bb as extension state, rate-limited by `SliceCoalescer`
+(`src/bridge/coalesce.ts`). The Info tab renders them. When no bridge is attached, the host reads one snapshot instead
+(`src/snapshot.ts`).
+
+**Where to find a feature:**
+
+| Feature                              | Start here                                                                                               |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Python cell and tool rows            | `src/cell.ts`, `src/code-preview.ts`, `src/notice.ts`, `src/ui/cell-body.tsx`                            |
+| `!cmd` shell turns                   | `src/user-bash.ts`                                                                                       |
+| Subagent threads                     | `src/bridge/child-thread.ts`, `src/ui/cancel-subagent.tsx`, the spawner in `server.ts`                   |
+| Prime sessions page and Open in bb   | `src/ui/sessions-page.tsx`, `src/ui/session-list.ts`, `src/session-catalog.ts`, `src/session-threads.ts` |
+| Info tab, harness tab                | `src/ui/info.tsx`, `src/ui/pushed.tsx`, `src/ui/harness-tab.tsx`                                         |
+| Goal and quota cards                 | `src/composer-banners.tsx`, `src/panel.ts`                                                               |
+| Background tasks and Stop            | `src/bridge/background-task.ts`                                                                          |
+| Hidden forks (side chat and similar) | `src/hidden-fork.ts`                                                                                     |
+| Settings page                        | `src/ui/settings-page.tsx`, `src/prime-settings.ts`                                                      |
+| Skills and prompt templates          | `src/native-roots.ts`, `src/bridge/skill-roots.ts`                                                       |
+| Account usage                        | `src/usage.ts`, `src/usage-source.ts`                                                                    |
+| `bb` kernel module                   | `skill/` (Python), `src/bridge/bb-socket.ts`                                                             |
+| `bb prime` CLI                       | `src/cli.ts`                                                                                             |
+
+`components/`, `lib/` and `hooks/` are copied from bb's component registry. Change them upstream, not here.
+
+## Rules the code keeps
+
+- **One supported daemon version.** `SUPPORTED_DAEMON` in `src/bridge/bridge.ts` names the daemon schema revision the
+  bridge was written for (31, Prime Agent 0.10.7). Any other revision reports "needs update" and refuses new threads.
+  Raise it only after checking the daemon shapes the bridge reads on the new release.
+- **bb only owns what bb started.** A thread opened on a session another client runs never renames, re-models, unloads
+  or kills that session. Archive and delete only detach; Stop aborts the current turn.
+- **A subagent stays its parent's.** Its thread only attaches: it never creates, renames or kills the subagent's
+  session. Messages from the thread reach the subagent as the owner's (a steer while it runs, a follow-up when it is
+  idle), and Stop interrupts its current turn. Only **Cancel subagent** (thread menu or sessions page) cancels it;
+  archive, delete and restarts only let go of the thread.
+- **Hidden forks are not sessions of their own.** A Prime thread that bb or another plugin forks to work aside (bb's
+  side chat, for example) is left off the sessions page, and its Prime worker is unloaded when the fork is archived or
+  deleted.
+- **The plugin stores very little:** one record per thread (which bb thread belongs to which session file), images from
+  tool results, and the `bb` module's files. Everything else is read from the daemon or Prime's session files.
+- **Mirrored rules drift silently.** `levelsFor` and `tiersFor` in `src/bridge/bridge.ts` copy the daemon's rules for
+  reasoning levels and service tiers. Re-record the catalog fixture when Prime changes them.
+
+## The `bb` kernel module
+
+`src/host.ts` installs `skill/` as `~/.agents/skills/bb`, hidden from the model's skill list; the thread's system prompt
+mentions it instead. When a thread starts, the bridge writes `~/.agents/skills/bb/sessions/<sessionId>.json` with the
+path of a per-bridge Unix socket. The module finds that file through `RLM_SESSION_ID` and sends one JSON line per call
+(`tools`, `call`, `ask_user`, `notify`, plus automatic `stream` and `diff`). Outside a bb thread every call raises
+`RuntimeError`.
+
+## Limits, and whose they are
+
+"Prime" means only a Prime Agent change can lift the limit. "Ours" means the plugin chose it and could change it.
+
+| Limit                                                     | Why                                                                                                                                                                                                                          | Whose |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| Only full access; no approval modes, no plan mode         | Prime's agent loop has a hook before each tool call, but no client can answer it: the daemon has no command or event for that. Prime 0.10.7 has no plan mode. The bridge accepts `full` and refuses `plan`.                  | Prime |
+| Auto-compaction and auto-retry are global, not per thread | The daemon commands that change them also write Prime's global settings file, and a new session cannot set them. No client command writes a project settings file.                                                           | Prime |
+| Archiving a subagent's thread leaves the subagent running | The subagent belongs to its parent session, so bb's thread lifecycle (archive, delete, restart) only lets go of the thread. Cancel it with **Cancel subagent** in the thread menu or on the sessions page.                   | Ours  |
+| Python skills installed through bb do not load in Prime   | bb's skill folders are passed to Prime as they are. A folder that is or holds a Python skill (it has a `pyproject.toml`) is left out, because Prime would import it in every bb kernel. None of bb's own skills is affected. | Ours  |
+| bb cannot replace Prime's system prompt                   | Prime's system prompt explains its Python kernel to the model. Replacing it would remove that, so the bridge only appends bb's instructions.                                                                                 | Ours  |
+
+## Tests
+
+`tests/bridge.conformance.test.ts` drives the bridge against a fake daemon. `tests/replay.test.ts` replays recorded
+daemon streams (`tests/fixtures/*.jsonl`) through the adapter and translator. `scripts/*-live.ts` record new streams from
+a real daemon; see [CONTRIBUTING](../CONTRIBUTING.md).
