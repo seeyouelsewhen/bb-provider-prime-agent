@@ -1,0 +1,14 @@
+# Compatibility
+
+| Plugin | bb    | Prime Agent                          |
+| ------ | ----- | ------------------------------------ |
+| 0.2.1+ | 0.51+ | 0.10.7 or newer (tested with 0.10.7) |
+| 0.1.x  | 0.51+ | 0.10.7 only                          |
+
+- **Newer Prime Agent:** works. Each thread shows one short notice that the version is newer than the tested one.
+- **A feature Prime no longer offers** turns off instead of breaking the thread.
+- **Older Prime Agent, or one without a command the plugin needs:** bb says so and names what is missing.
+- **Weekly check:** a GitHub workflow runs the plugin's tests against the newest Prime Agent from the stable and beta
+  channels. When one fails, it opens an issue named "Compatibility: Prime Agent <version>".
+
+New releases are listed in the [changelog](../CHANGELOG.md).

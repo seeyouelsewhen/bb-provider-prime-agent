@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.7] - 2026-12-04
+
+- Docs: a shorter README. Install details, troubleshooting and compatibility moved to their own pages in `docs/`.
+
 ## [0.2.6] - 2026-12-04
 
 - A subagent that keeps working after bb restarts gets a fresh thread in bb, so it shows as running again.
