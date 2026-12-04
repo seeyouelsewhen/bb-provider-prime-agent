@@ -32,7 +32,14 @@ const handlers: BbHandlers = {
   notify: refuse,
   stream: refuse,
   diff: refuse,
-  skills: () => ["fixture_search", "bb", "missing_module"],
+  skills: () => ({
+    fixture_search: join(root, "pkgs"),
+    bb: join(root, "skill"),
+    missing_module: join(root, "pkgs"),
+    // skills named like standard-library modules: the module that loads under that name is not theirs
+    secrets: join(root, "skills", "secrets"),
+    json: join(root, "skills", "json"),
+  }),
   skillCall: (event) => void events.push(event),
 };
 let server: ReturnType<typeof serveBb>;
@@ -119,7 +126,10 @@ def good(x):
     return x + 1
 `,
   );
-  server = serveBb(socket, { ...handlers, skills: () => ["fixture_search", "hostile"] });
+  server = serveBb(socket, {
+    ...handlers,
+    skills: () => ({ fixture_search: join(root, "pkgs"), hostile: join(root, "pkgs") }),
+  });
 });
 afterAll(() => {
   server.close();
@@ -130,6 +140,7 @@ const script = `
 import asyncio, inspect, json, sys, time
 sys.path[:0] = [${JSON.stringify(join(root, "skill", "src"))}, ${JSON.stringify(join(root, "pkgs"))}]
 import fixture_search as fs
+import secrets, json as jsonmod
 signature = inspect.signature(fs.search)
 raw_lookup = fs.lookup
 generator = fs.gen
@@ -140,9 +151,11 @@ out["signature"] = inspect.signature(fs.search) == signature
 out["name"] = fs.search.__name__ == "search" and fs.search.__doc__ == "Search."
 out["generator_untouched"] = fs.gen is generator
 out["class_untouched"] = inspect.isclass(fs.Result)
+out["stdlib_untouched"] = not getattr(secrets.token_hex, "__bb_instrumented__", False) and not getattr(jsonmod.dumps, "__bb_instrumented__", False)
 async def main():
     results = await asyncio.gather(*(fs.search(f"q{i}", limit=2) for i in range(5)))
     out["gather"] = [r.text for r in results]
+    out["token"] = len(secrets.token_hex(8)) + len(jsonmod.dumps({"a": 1}))
     out["loop"] = [fs.lookup(f"l{i}") for i in range(2)]
     out["nested"] = (await fs.outer("n")).text
     try:
@@ -181,6 +194,8 @@ describe.skipIf(python === undefined)("the bb module reports calls to the skills
       name: true,
       generator_untouched: true,
       class_untouched: true,
+      stdlib_untouched: true,
+      token: 16 + 8,
       gather: ["found Q0", "found Q1", "found Q2", "found Q3", "found Q4"],
       loop: ["sync l0", "sync l1"],
       nested: "found N",
@@ -208,6 +223,8 @@ describe.skipIf(python === undefined)("the bb module reports calls to the skills
     expect(by("boom").find((e) => e.phase === "end")).toMatchObject({ error: "ValueError: bad" });
     expect(by("lookup").find((e) => e.phase === "start")?.args).toEqual({ q: "l0" });
     expect(by("gen")).toEqual([]);
+    // nothing of a stdlib module is ever reported, whatever the skill is called
+    expect(events.filter((e) => e.skill === "secrets" || e.skill === "json" || e.fn === "token_hex")).toEqual([]);
     expect(events.every((e) => e.skill === "fixture_search")).toBe(true);
   }, 90_000);
 });

@@ -124,7 +124,13 @@ export function bbHandlers(
       const message = (output.text = (output.text + chunk).slice(-4000));
       host.push(() => [{ kind: "item.progress", key: { providerItemId: cell }, message, providerTurnId }]);
     },
-    skills: async () => (await host.skills()).flatMap((s) => (s.builtin ? [] : [s.name.replace(/-/g, "_")])),
+    // Only a module under the skill's own directory is instrumented (the kernel checks): a skill named like a stdlib module must not get that module's calls shown.
+    skills: async () =>
+      Object.fromEntries(
+        (await host.skills()).flatMap((s) =>
+          s.builtin || !s.dir ? [] : [[s.name.replace(/-/g, "_"), s.dir] as const],
+        ),
+      ),
     skillCall: async (event) => {
       if (event.phase === "start") host.skillCalled(host.adapter.openCell);
       const key = { providerItemId: `skill:${event.id}` },

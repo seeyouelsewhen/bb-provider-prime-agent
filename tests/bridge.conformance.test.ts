@@ -732,7 +732,9 @@ describe("bridge conformance", () => {
     );
     await bridge.settled((d) => d.kind === "item.open" && "key" in d && d.key.providerItemId === "call-s");
     // Prime's own skills are not instrumented; the user's are, named by module.
-    expect(await kernel(SESSION, "skills")).toEqual({ result: ["fixture_search"] });
+    expect(await kernel(SESSION, "skills")).toEqual({
+      result: { fixture_search: new URL("./fixtures/skills/fixture-search", import.meta.url).pathname },
+    });
     for (const [id, query] of [
       ["9:1", "Astro release"],
       ["9:2", "Bun release"],

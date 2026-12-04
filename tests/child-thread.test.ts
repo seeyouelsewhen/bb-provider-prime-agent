@@ -629,8 +629,12 @@ describe("bb tools in a subagent", () => {
       method: "thread/start",
       params: { threadId: "thr_sk", cwd: "/", instructionMode: "append", options, dynamicTools: [TOOL] },
     } as never);
-    expect(await kernel(CHILD, "skills")).toEqual({ result: ["fixture_search"] });
-    expect(await kernel(CHILD, "skills")).toEqual({ result: ["fixture_search"] });
+    expect(await kernel(CHILD, "skills")).toEqual({
+      result: { fixture_search: new URL("./fixtures/skills/fixture-search", import.meta.url).pathname },
+    });
+    expect(await kernel(CHILD, "skills")).toEqual({
+      result: { fixture_search: new URL("./fixtures/skills/fixture-search", import.meta.url).pathname },
+    });
     expect(commands.filter((c) => c.type === "get_commands")).toHaveLength(1);
     await kernel(CHILD, "skill_call", {
       id: "5:1",

@@ -41,8 +41,8 @@ export interface BbHandlers {
   stream(text: string): void;
   /** One successful `edit()` in the kernel: the file and the replaced text. */
   diff(path: string, oldText: string, newText: string): void;
-  /** The modules of the skills whose calls the kernel reports (the user's and the project's, not Prime's own). */
-  skills(): string[] | Promise<string[]>;
+  /** The skills whose calls the kernel reports (the user's and the project's, not Prime's own): module name -> the skill's directory. */
+  skills(): Record<string, string> | Promise<Record<string, string>>;
   /** The start or the end of one call to a skill's function, as the kernel saw it. */
   skillCall(event: SkillCallEvent): void | Promise<void>;
 }

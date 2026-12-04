@@ -2,6 +2,12 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.13] - 2026-12-04
+
+- Fix: skill rows only cover a skill's own Python module. Before, a markdown skill whose name matched a Python module
+  (for example bb's "secrets" skill and Python's `secrets`) made that module's calls and results show as rows. Restart
+  running Prime sessions to load the fix.
+
 ## [0.2.12] - 2026-12-04
 
 - Subagent threads are titled with the subagent's name only.

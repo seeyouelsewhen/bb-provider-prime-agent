@@ -328,8 +328,18 @@ def _instrument_module(skill: str, module) -> None:
             _log_once(f"{skill}.{name}", error)
 
 
+def _lives_under(module, root: str) -> bool:
+    """The module's file is inside the skill's own directory: only then are its calls the skill's."""
+    try:
+        path = os.path.realpath(module.__file__)
+        base = os.path.realpath(root)
+        return path == base or path.startswith(base + os.sep)
+    except Exception:
+        return False
+
+
 def _instrument_skills() -> None:
-    """Wraps the public functions of the skill modules the bridge names, once each.
+    """Wraps the public functions of the skill modules the bridge names (module -> the skill's directory), once each.
 
     The module object in `sys.modules` is the one the kernel namespace holds."""
     global _skills_named
@@ -340,9 +350,14 @@ def _instrument_skills() -> None:
     except Exception:
         return
     _skills_named = bool(names)
-    for skill in names or []:
+    roots = names if isinstance(names, dict) else {}
+    for skill, root in roots.items():
         module = sys.modules.get(skill)
         if skill == __name__.split(".")[0] or skill in _instrumented_modules or not isinstance(module, type(sys)):
+            continue
+        if not _lives_under(module, root):
+            # a skill named like a stdlib or installed module (`secrets`, `json`): that module is not the skill's
+            _instrumented_modules.add(skill)
             continue
         _instrument_module(skill, module)
         _instrumented_modules.add(skill)

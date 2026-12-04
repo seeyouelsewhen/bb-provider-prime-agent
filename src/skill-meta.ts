@@ -3,9 +3,12 @@
 //     bb-row: web-search          # web-search | web-fetch | image-view | file-read
 //     bb-query-arg: query         # bb-url-arg / bb-path-arg for the other kinds
 import { open, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 /** A skill Prime loaded, and what its SKILL.md frontmatter says about how bb shows a call to it (`metadata: bb-row`, `bb-*-arg`). */
 export interface SkillInfo {
   name: string;
+  /** The skill's own directory (where its SKILL.md is): only a module that lives under it is instrumented. */
+  dir?: string;
   /** Bundled with Prime: its calls have rows of their own, so they are not reported as skill calls. */
   builtin?: boolean;
   row?: SkillRow;
@@ -76,6 +79,7 @@ export async function skillsOf(
         ? [
             readSkillInfo(row.name.slice("skill:".length), row.sourceInfo?.path).then((info) => ({
               ...info,
+              ...(row.sourceInfo?.path ? { dir: dirname(row.sourceInfo.path) } : {}),
               ...(row.sourceInfo?.source === "builtin" ? { builtin: true } : {}),
             })),
           ]
