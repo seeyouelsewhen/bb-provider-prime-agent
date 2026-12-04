@@ -1,4 +1,4 @@
-// State slices reach bb as extension.state deltas; bb stores one DB row per delta, so a slice is sent only when its value changed, and a burst of changes becomes one delta of the latest value.
+// State slices reach bb as extension.state deltas; bb stores one DB row per delta, so a slice is sent only when its value changed.
 import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
 
 type StateDelta = Extract<ThreadDelta, { kind: "extension.state" }>;
@@ -6,51 +6,17 @@ const STATE_PREFIX = "provider-prime/";
 export const isSliceDelta = (delta: ThreadDelta): delta is StateDelta =>
   delta.kind === "extension.state" && delta.extensionKind.startsWith(STATE_PREFIX);
 
-interface Thread {
-  sent: Map<string, string>;
-  pending: Map<string, { delta: StateDelta; signature: string }>;
-  lastFlush: number;
-  timer?: ReturnType<typeof setTimeout>;
-}
-
-/** Leading edge: the first change after a quiet period goes out at once. Trailing edge: changes within `delayMs` of the last send go out together when it has passed. */
-export class SliceCoalescer {
-  private readonly threads = new Map<string, Thread>();
-  constructor(
-    private readonly send: (threadId: string, deltas: ThreadDelta[]) => void,
-    private readonly delayMs = 300,
-  ) {}
-
-  push(threadId: string, delta: StateDelta): void {
-    const thread = this.thread(threadId);
+/** Remembers what each thread's slices last said, so a repeat is not sent again. */
+export class SliceChanges {
+  private readonly sent = new Map<string, string>();
+  changed(threadId: string, delta: StateDelta): boolean {
+    const key = `${threadId}\u0000${delta.extensionKind}`;
     const signature = JSON.stringify(delta.payload);
-    if (thread.sent.get(delta.extensionKind) === signature) thread.pending.delete(delta.extensionKind);
-    else thread.pending.set(delta.extensionKind, { delta, signature });
-    if (!thread.pending.size || thread.timer) return;
-    const wait = thread.lastFlush + this.delayMs - Date.now();
-    if (wait <= 0) this.flush(threadId);
-    else thread.timer = setTimeout(() => this.flush(threadId), wait);
+    if (this.sent.get(key) === signature) return false;
+    this.sent.set(key, signature);
+    return true;
   }
-
-  flush(threadId: string): void {
-    const thread = this.threads.get(threadId);
-    if (!thread) return;
-    clearTimeout(thread.timer);
-    thread.timer = undefined;
-    if (!thread.pending.size) return;
-    const deltas = [...thread.pending.values()];
-    thread.pending.clear();
-    thread.lastFlush = Date.now();
-    for (const { delta, signature } of deltas) thread.sent.set(delta.extensionKind, signature);
-    this.send(
-      threadId,
-      deltas.map(({ delta }) => delta),
-    );
-  }
-
-  private thread(threadId: string): Thread {
-    let thread = this.threads.get(threadId);
-    if (!thread) this.threads.set(threadId, (thread = { sent: new Map(), pending: new Map(), lastFlush: 0 }));
-    return thread;
+  forget(threadId: string): void {
+    for (const key of this.sent.keys()) if (key.startsWith(`${threadId}\u0000`)) this.sent.delete(key);
   }
 }

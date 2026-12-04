@@ -66,6 +66,14 @@ describe("cell summary line (ipython/tests.rs)", () => {
       durationMs: 2,
     });
   });
+  it("a spawn whose brief mentions agent_message.send is a spawn, not a message; the calls decide, not text inside strings", () => {
+    const brief =
+      "h = await rlm.spawn('Reply to your parent with agent_message.send(\"pong\")', name='kid')\nprint(h.name)";
+    expect(cell(brief, {}).kind).toBe("spawn");
+    const send = "x = '''see\nrlm.collect()'''\nawait agent_message.send('hi', receiver_role='parent')";
+    expect(cell(send, {}).kind).toBe("agentMessage");
+    expect(cell("# await agent_message.send('x')\nprint(1)", {}).kind).toBe("python");
+  });
   it("a failed agent_message.send reads Failed with the error, whatever the cell's kind", () => {
     const view = cell("await agent_message.send('hi', receiver_role='parent')", {
       status: "error",
@@ -273,13 +281,16 @@ describe("cell summary line (ipython/tests.rs)", () => {
       sentAgentMessages: [sent],
     });
     expect(view.kind).toBe("agentMessage");
-    expect(view.presentation).toEqual({
-      label: { pending: "Messaging", completed: "Messaged" },
+    expect(view.presentation).toMatchObject({
+      label: { pending: "Messaging", completed: "To parent" },
       icon: { glyph: "Sent" },
-      title: "Worker · delivered",
+      title: "\u00b7 Ping.",
     });
+    expect(JSON.parse(view.presentation.detail!.slice("prime-sent:".length))).toEqual([
+      { to: "parent", text: "Ping.\nThen report back.", role: "parent", delivered: true },
+    ]);
     expect(view.output).toBe("");
-    const queued = cell("send()", {
+    const queued = cell("await agent_message.send('Ping.', receiver_role='child')", {
       status: "ok",
       sentAgentMessages: [
         {
@@ -290,7 +301,9 @@ describe("cell summary line (ipython/tests.rs)", () => {
         },
       ],
     });
-    expect(queued.presentation.title).toBe("send() · ↑ 1 lines");
+    expect(queued.presentation.title).toBe("\u00b7 Ping.");
+    expect(queued.presentation.badge).toMatchObject({ label: "waiting", tone: "neutral" });
+    expect(view.presentation.badge).toBeUndefined();
     expect(
       cell("agent_message.send('x', receiver_role='child', receiver_name='worker')", undefined, "running").presentation
         .title,
@@ -300,6 +313,124 @@ describe("cell summary line (ipython/tests.rs)", () => {
       sentAgentMessages: [{ id: "agentmsg_4" }, { message: 1 as unknown as string }],
     });
     expect(malformed.presentation.title).toBe("parent");
+  });
+  it("a cell that only asks for a refinement is hidden unless it failed; a refinement with other work stays", () => {
+    expect(cell('await refine.run("tidy memory")', { status: "ok" }).presentation.suppress).toBe(true);
+    expect(cell('import x\nawait refine.run("tidy")\nprint(1)', { status: "ok" }).presentation.suppress).toBe(true);
+    expect(
+      cell('await refine.run("t")', { status: "error", error: { ename: "E" } }).presentation.suppress,
+    ).toBeUndefined();
+    expect(cell('await refine.run("t")\nx = compute()', { status: "ok" }).presentation.suppress).toBeUndefined();
+  });
+  it("a cell is titled by what it does, not by ending the turn, reading the inbox or sleeping", () => {
+    const mixed = "report = await build_report('x')\nawait rlm.end_turn()";
+    expect(cell(mixed, { status: "ok", durationMs: 5 }).presentation.title).toContain("build_report");
+    expect(cell(mixed, { status: "ok", durationMs: 5 }).presentation.suppress).toBeUndefined();
+  });
+  it("a cell that only waits is hidden under ten seconds, and above it reads Waited with the time", () => {
+    const wait = "import asyncio\nawait asyncio.sleep(30)\nprint(h.poll())\nmsgs = await rlm.inbox.read()";
+    expect(cell(wait, { status: "ok", durationMs: 2000, stdout: "None\n" }).presentation.suppress).toBe(true);
+    const long = cell(wait, { status: "ok", durationMs: 125_000, stdout: "None\n" });
+    expect(long.presentation).toMatchObject({
+      label: { pending: "Waiting", completed: "Waited" },
+      icon: { glyph: "Clock" },
+    });
+    expect(long.presentation.suppress).toBeUndefined();
+    expect(cell(wait, { status: "error", error: { ename: "E" } }).presentation.suppress).toBeUndefined();
+  });
+  it("plumbing noise leaves the output, and the instructions to the model about a backgrounded cell become one line", () => {
+    const out = cell("x = 1\nawait rlm.end_turn()", {
+      status: "ok",
+      stdout: "1\n",
+      result: "{'endedTurn': True}",
+    }).output;
+    expect(out).toBe("1");
+    const bg = cell("import time\ntime.sleep(60)\nprint(1)", {
+      status: "ok",
+      stdout:
+        "The cell outlived this call's 5s wait budget; the cell was auto-backgrounded (cell d45e1d9b-1) and keeps running \u2014 nothing was killed. Answer the incoming message or continue the turn: a new cell can run while it waits. The user can cancel backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired, which may lose unsnapshotted state.",
+    }).output;
+    expect(bg).toBe("Moved to background \u2014 still running");
+  });
+  it("record calls read as one line and labelled rows, not as the reprs Prime returns", () => {
+    const rows = cell("print(await rlm.collect())", {
+      status: "ok",
+      stdout:
+        "[RLMChildResult(rlm_child_id='sub-1', session_name='kid-a', session_dir=PosixPath('/x/sub-1'), status='done', settled=True, answer_preview='Done. Sent.', answer_text='Done.', error=None, duration_ms=4100, tool_use_count=1), RLMChildResult(rlm_child_id='sub-2', session_name='r39-launch', session_dir=PosixPath('/x/sub-2'), status='running', settled=False, answer_preview=None, answer_text=None, error=None, duration_ms=7380000, tool_use_count=9)]\n",
+    });
+    expect(rows.presentation).toMatchObject({
+      label: { completed: "Subagents" },
+      icon: { glyph: "UserRound" },
+      title: "\u00b7 kid-a done \u00b7 r39-launch running",
+    });
+    expect(rows.output).toBe("kid-a  done  4s  Done. Sent.\nr39-launch  running  2h 03m");
+    const beat = cell('hb = await rlm_heartbeat.create("noop", interval="1h", label="q-beat")\nprint(hb)', {
+      status: "ok",
+      stdout:
+        "{'heartbeat': {'id': 'd5fa', 'status': 'active', 'label': 'q-beat', 'schedule': {'kind': 'cron', 'expression': '0 * * * *'}, 'next_run_at': '2026-12-04T12:00:00.000Z'}}\n",
+    });
+    expect(beat.presentation).toMatchObject({
+      label: { completed: "Scheduled heartbeat" },
+      title: "\u00b7 q-beat \u00b7 0 * * * *",
+    });
+    expect(beat.output).toBe("Heartbeat: q-beat\nSchedule: 0 * * * *\nNext run: 2026-12-04T12:00:00.000Z");
+    expect(
+      cell('await rlm_heartbeat.delete("d5fa")', { status: "ok", result: "{'heartbeat': {'label': 'q-beat'}}" })
+        .presentation,
+    ).toMatchObject({
+      label: { completed: "Removed heartbeat" },
+      title: "\u00b7 q-beat",
+    });
+    expect(cell('await goal.create("Ship the thing")', { status: "ok" }).presentation).toMatchObject({
+      label: { completed: "Set goal" },
+      title: "\u00b7 Ship the thing",
+    });
+    expect(cell("await goal.complete()", { status: "ok" }).presentation.label.completed).toBe("Goal complete");
+    expect(
+      cell('rlm.harness.create_memory("scratch note", "body", id="n")', { status: "ok" }).presentation,
+    ).toMatchObject({
+      label: { completed: "Saved memory" },
+      title: "\u00b7 scratch note (local)",
+    });
+    expect(cell('await rlm.delete_subagent("kid-a")', { status: "ok" }).presentation).toMatchObject({
+      label: { completed: "Deleted subagent" },
+      title: "\u00b7 kid-a",
+    });
+    expect(
+      cell('print(compact.run("x"))', {
+        status: "ok",
+        stdout: "{'scheduled': False, 'reason': 'session is too short to compact'}\n",
+      }).presentation,
+    ).toMatchObject({
+      label: { completed: "Compaction not scheduled" },
+      title: "\u00b7 session is too short to compact",
+    });
+    // other work in the cell, or a failure, keeps the raw row
+    expect(cell('await goal.create("x")\nrun_everything()', { status: "ok" }).presentation.label.completed).toBe("Ran");
+    expect(
+      cell("print(await rlm.collect())", { status: "ok", stdout: "unrecognised output" }).presentation.label.completed,
+    ).toBe("Collected");
+  });
+  it("an attach-only cell is hidden (the image row shows it); a cell that does more keeps its row; a skill the plugin does not know renders as any cell", () => {
+    expect(cell('attach_image("/tmp/red.png")', { status: "ok", stdout: "Loaded 1 image" }).presentation.suppress).toBe(
+      true,
+    );
+    expect(cell('attach_image("/tmp/red.png")\nprint(1)', { status: "ok" }).presentation.suppress).toBeUndefined();
+    const other = cell('res = await some_skill("a query")\nprint(res)', { status: "ok", stdout: "answer\n" });
+    expect(other.item).toMatchObject({ type: "tool", tool: "python_repl" });
+    expect(other.presentation.label.completed).toBe("Ran");
+  });
+  it("a spawn cell is hidden (the subagent's card is the row) unless it failed; several spawns in one cell read as one header", () => {
+    expect(cell("h = await rlm.spawn(p, name='worker-a')", { status: "ok" }).presentation.suppress).toBe(true);
+    expect(
+      cell("h = await rlm.spawn(p, name='a')", { status: "error", error: { ename: "E" } }).presentation.suppress,
+    ).toBeUndefined();
+    const fan = cell(
+      "await rlm.spawn(p, name='a')\nawait rlm.spawn(p, name='b')\nawait rlm.spawn(p, name='c')\nawait rlm.spawn(p, name='d')",
+      { status: "ok" },
+    ).presentation;
+    expect(fan).toMatchObject({ label: { completed: "Started 4 subagents" }, title: "\u00b7 a, b, c +1" });
+    expect(fan.suppress).toBeUndefined();
   });
   it("spawn and collect cells are titled from the call", () => {
     const spawn = cell("h = await rlm.spawn(prompt, name='worker-a', cwd='.')", {

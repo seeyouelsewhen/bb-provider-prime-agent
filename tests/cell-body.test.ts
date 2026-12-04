@@ -3,7 +3,10 @@ import { cellPayload, tracebackTones, visibleLines } from "../src/ui/cell-body.j
 
 describe("python cell body in bb's timeline", () => {
   it("reads the code and the output of a python_repl tool row, and nothing from other payloads", () => {
-    expect(cellPayload({ arguments: { code: "print(1)" }, output: "1" })).toEqual({ code: "print(1)", output: "1" });
+    expect(cellPayload({ arguments: { code: "print(1)" }, output: "1" })).toEqual({
+      code: "print(1)",
+      output: "1",
+    });
     expect(cellPayload({ arguments: { code: "x" } })).toEqual({ code: "x", output: "" });
     expect(cellPayload({ arguments: { path: "a" }, output: "o" })).toBeNull();
     expect(cellPayload(null)).toBeNull();

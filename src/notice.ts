@@ -1,6 +1,7 @@
 // How bb shows the daemon's displayed `custom` transcript rows (inbox notices, agent mail, slash results, refinement outcomes, ...):
 // the port of pa-tui custom_message/{mod,refinement,injected_prompt}.rs onto one bb row each. Pure functions of the wire message.
 import { formatDuration } from "./cell.js";
+import { messageView, noticeRows } from "./inbox.js";
 
 export interface CustomMessage {
   customType?: string;
@@ -16,6 +17,13 @@ export interface NoticeView {
   glyph: string;
   failed?: boolean;
   exitCode?: number;
+  /** The row's headline after its label, the tool name its body renderer is picked by, a muted tint, and what the renderer needs (sender, class). */
+  headline?: string;
+  tool?: string;
+  tint?: { dark: string; light: string };
+  args?: Record<string, unknown>;
+  /** The row only says that its background task is done: it is left out when the task's own row showed that, and succeeded. */
+  quiet?: boolean;
   /** The background task the row reports done (`shell:<pid>` or `cell:<id>`) and how it ended. */
   task?: { taskId: string; status: "completed" | "failed" | "interrupted" };
 }
@@ -48,28 +56,45 @@ function counterpart(from: unknown): string {
   );
 }
 
-/** `Harness refined \u00b7 2 memories created` and its failure/partial/rollback forms (refinement.rs::refinement_outcome_line). */
-function refinementLine(edits: Record<string, unknown>[], rollbackOf: string | undefined): string {
+const NOUNS: Record<string, [string, string]> = {
+  memory: ["Memory", "note"],
+  prompt: ["Instructions", "instruction"],
+  skill: ["Skills", "skill"],
+  subagent: ["Subagents", "subagent"],
+};
+const DONE: Record<string, string> = { create: "added", update: "updated", delete: "deleted" };
+
+/** What a refinement did, in the owner's words ("Memory updated", "1 note deleted"): never "harness", never an id. */
+function refinementLine(
+  edits: Record<string, unknown>[],
+  rollbackOf: string | undefined,
+): { title: string; headline: string; failed: boolean } {
   const applied = edits.filter((e) => e.applied === true);
-  const operation = rollbackOf ? "Harness rollback" : "Harness refinement";
+  const kinds = [...new Set(edits.map((e) => str(e.kind) ?? ""))];
+  const subject = kinds.length === 1 ? (NOUNS[kinds[0]!]?.[0] ?? "Settings") : "Memory and instructions";
   if (edits.length === 0)
-    return rollbackOf
-      ? "Harness rollback unchanged \u00b7 no edits applied"
-      : "Harness unchanged \u00b7 no edits applied";
-  if (applied.length === 0) return `${operation} failed \u00b7 0/${edits.length} edits applied`;
+    return {
+      title: `${subject === "Settings" ? "Memory" : subject} unchanged`,
+      headline: "no edits applied",
+      failed: false,
+    };
+  if (applied.length === 0)
+    return {
+      title: `${subject} ${rollbackOf ? "rollback" : "update"} failed`,
+      headline: `0/${edits.length} edits applied`,
+      failed: true,
+    };
   const n = applied.length;
+  const noun = kinds.length === 1 ? (NOUNS[kinds[0]!]?.[1] ?? "edit") : "edit";
+  const actions = [...new Set(applied.map((e) => DONE[str(e.action) ?? ""] ?? "changed"))];
+  const what = `${n} ${plural(n, noun, `${noun}s`)} ${actions.length === 1 ? actions[0] : "changed"}`;
   if (n < edits.length)
-    return `${rollbackOf ? "Harness partially rolled back" : "Harness partially refined"} \u00b7 ${n}/${edits.length} edits applied`;
-  if (rollbackOf) return `Harness rollback completed \u00b7 ${n} ${plural(n, "edit", "edits")} applied`;
-  const kind = str(applied[0]!.kind) ?? "";
-  if (applied.every((e) => e.kind === kind)) {
-    const noun = kind === "memory" ? plural(n, "memory", "memories") : plural(n, kind, `${kind}s`);
-    const action = applied.every((e) => e.action === applied[0]!.action)
-      ? ({ create: "created", update: "updated", delete: "deleted" }[str(applied[0]!.action) ?? ""] ?? "changed")
-      : "changed";
-    return `Harness refined \u00b7 ${n} ${noun} ${action}`;
-  }
-  return `Harness refined \u00b7 ${n} edits applied`;
+    return {
+      title: `${subject} ${rollbackOf ? "partly rolled back" : "partly updated"}`,
+      headline: `${n}/${edits.length} edits applied`,
+      failed: false,
+    };
+  return { title: `${subject} ${rollbackOf ? "rolled back" : "updated"}`, headline: what, failed: false };
 }
 
 const EDIT_FIELDS: [string, string][] = [
@@ -87,31 +112,27 @@ function fieldLines(value: unknown): string[] {
     return Object.keys(value).length ? [JSON.stringify(value)] : [];
   return [];
 }
-/** One edit: `Created local memory \`id\``, its reason, then the fields (a changed field as - / + rows). */
+/** One edit as short lines: what happened to which note, why, and for an update only the fields that changed. */
 function refinementEdit(edit: Record<string, unknown>, fallbackScope: string): string[] {
   const before = record(edit.before),
     after = record(edit.after);
   const scope = str(after.scope) ?? str(before.scope) ?? fallbackScope;
   const applied = edit.applied === true;
   const action = str(edit.action) ?? "",
-    kind = str(edit.kind) ?? "",
-    id = str(edit.id) ?? "";
+    kind = str(edit.kind) === "prompt" ? "instruction" : (str(edit.kind) ?? "");
+  const name = str(after.title) ?? str(before.title) ?? str(edit.id) ?? "";
+  const where = scope === "global" ? "global " : "";
   const head = applied
-    ? `${{ create: "Created", update: "Updated" }[action] ?? "Deleted"} ${scope} ${kind} \`${id}\``
-    : `Failed to ${action} ${scope} ${kind} \`${id}\`${str(edit.error) ? `: ${str(edit.error)}` : ""}`;
+    ? `${{ create: "Added", update: "Updated" }[action] ?? "Deleted"}: ${where}${kind} ${name}`
+    : `Could not ${action}: ${where}${kind} ${name}${str(edit.error) ? ` (${str(edit.error)})` : ""}`;
   const lines = [head];
   if (str(edit.reason)) lines.push(`  ${str(edit.reason)}`);
-  const proposed = Object.keys(after).length ? after : applied ? before : edit;
-  for (const [key, label] of EDIT_FIELDS) {
-    const removed = fieldLines(before[key]),
-      added = fieldLines(after[key]);
-    if (applied && Object.keys(before).length && Object.keys(after).length) {
-      if (!removed.length && !added.length) continue;
-      if (removed.join("\n") === added.join("\n")) lines.push(`  ${label}: ${added.join("\n")}`);
-      else lines.push(`  ${label}:`, ...removed.map((l) => `    - ${l}`), ...added.map((l) => `    + ${l}`));
-    } else {
-      const value = fieldLines(proposed[key]);
-      if (value.length) lines.push(`  ${label}: ${value.join("\n")}`);
+  if (applied && action === "update") {
+    for (const [key, label] of EDIT_FIELDS) {
+      const removed = fieldLines(before[key]),
+        added = fieldLines(after[key]);
+      if (removed.join("\n") !== added.join("\n"))
+        lines.push(`  ${label}:`, ...removed.map((l) => `    - ${l}`), ...added.map((l) => `    + ${l}`));
     }
   }
   return lines;
@@ -122,17 +143,19 @@ function refinement(m: CustomMessage, details: Record<string, unknown>): NoticeV
   const rollbackOf = str(details.rollbackOf);
   const scope = str(details.scope) ?? "local";
   const line = refinementLine(edits, rollbackOf);
-  const meta = `${line}${SEP}Refinement ${str(details.refinementId) ?? ""}${SEP}${scope}${rollbackOf ? `${SEP}rollback of ${rollbackOf}` : ""}`;
-  const text = [str(details.summary), meta, ...edits.flatMap((e) => ["", ...refinementEdit(e, scope)])]
-    .filter((p) => p !== undefined)
+  const text = [
+    ...edits.flatMap((e) => refinementEdit(e, scope)),
+    ...(str(details.summary) ? ["", str(details.summary)] : []),
+  ]
     .join("\n")
     .trim();
   return {
     customType: "refinement_outcome",
-    title: clip(line.startsWith("Harness refined \u00b7") ? "Harness refined" : line),
+    title: line.title,
+    headline: line.headline,
     text,
     glyph: "Sparkles",
-    failed: edits.length > 0 && !edits.some((e) => e.applied === true),
+    failed: line.failed,
   };
 }
 
@@ -146,6 +169,14 @@ const GOAL_LABELS: Record<string, string> = {
   budget_limit: "Goal budget limit",
   objective_updated: "Goal updated",
 };
+
+/** The rows for one `role: custom` message: an inbox notice is one row per message it carries, any other message one row. */
+export function noticeViews(m: CustomMessage): NoticeView[] {
+  if (m.display !== false && m.customType === "inbox_notice")
+    return noticeRows(customText(m.content), record(m.details));
+  const view = noticeView(m);
+  return view ? [view] : [];
+}
 
 /** The row for one `role: custom` message, or undefined when bb shows nothing for it. */
 export function noticeView(m: CustomMessage): NoticeView | undefined {
@@ -183,22 +214,19 @@ export function noticeView(m: CustomMessage): NoticeView | undefined {
       return refinement(m, details);
     case "agent_message":
       if (str(details.id) === undefined || str(details.message) === undefined) break;
-      return row(`Agent message${SEP}\u2193 ${counterpart(details.from)}`, "Mail", { text: str(details.message)! });
+      return {
+        ...messageView({
+          class: "agent-message",
+          text: `[agent-message from ${counterpart(details.from)}]\n\n${str(details.message)!}`,
+        }),
+        customType,
+      };
     case "rlm_child_terminal_notice":
     case "rlm_child_failure": {
-      const name = str(details.sessionName) || /child:([^\]\s]+)/.exec(text)?.[1] || "unknown";
-      return row(`Agent message${SEP}\u2193 ${name}`, "Mail", {
-        failed: customType === "rlm_child_failure",
-      });
-    }
-    case "inbox_notice": {
-      const count = typeof details.count === "number" ? details.count : undefined;
-      const unread = details.class === "reminder";
-      const what =
-        count === undefined
-          ? ""
-          : `${SEP}${count} ${unread ? "unread" : "new"} ${plural(count, "message", "messages")}`;
-      return row(`Agent inbox${what}`, "Inbox");
+      return {
+        ...messageView({ class: customType === "rlm_child_failure" ? "child-failed" : "child-exited", text }),
+        customType,
+      };
     }
     case "async_bash_completion": {
       const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;

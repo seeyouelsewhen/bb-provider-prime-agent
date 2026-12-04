@@ -28,7 +28,7 @@ import {
 import type { Server as NetServer } from "node:net";
 import { decodePrimeBridgeRequest, type Request, type ThreadRequest } from "./commands.js";
 import { DaemonClient, DaemonError, log, socketCandidates, type Frame, type SessionEvent } from "./daemon-client.js";
-import { DaemonEventAdapter, childEvent, userText } from "./daemon-events.js";
+import { DaemonEventAdapter, childEvent, isRefineWorker, stateIsIdle, userText } from "./daemon-events.js";
 import { isNativeSkillPath, nativeSkillDirs } from "../native-roots.js";
 import { ClaimStore, type PrimeSessionClaim } from "./session-state.js";
 import {
@@ -69,13 +69,12 @@ import { recentHistory } from "./recent-history.js";
 import { usageBaseline } from "./usage-baseline.js";
 import { stopIntent } from "./stop-intent.js";
 import { isRestartResume, RESTART_RESUME_NOTICE } from "./restart-resume.js";
-import { isSliceDelta, SliceCoalescer } from "./coalesce.js";
+import { isSliceDelta, SliceChanges } from "./coalesce.js";
 import { Projection } from "./projection.js";
 import { stopBackgroundTask } from "./background-task.js";
 import { promptParts } from "./prompt-parts.js";
 import { holdsPythonSkill } from "./skill-roots.js";
 import { ownBuildId } from "./build-watch.js";
-import { sweepClaims, type Presence } from "./claim-sweep.js";
 import { BridgeShim } from "./shim.js";
 import { LOGIC_CONTRACT, type BridgeLogic, type LogicFactory, type LogicState } from "./logic-contract.js";
 import { userBashCommand } from "../user-bash.js";
@@ -113,10 +112,7 @@ interface Child extends Stream {
   note?: string;
 }
 interface Session extends Stream {
-  shellTimer?: ReturnType<typeof setTimeout>;
   /** While a run is open: a probe that notices a daemon that stopped answering without closing the socket. */
-  watchdog?: ReturnType<typeof setInterval>;
-  probeMisses?: number;
   claim: PrimeSessionClaim;
   applied: Applied;
   /** A thread opened on an existing session shows that session's transcript at its first turn/start (bb's spawn marker), which never reaches the daemon. */
@@ -135,7 +131,6 @@ interface Session extends Stream {
   steered: string[];
   /** Events of another client's turn that wait for bb to take its prompt as a new turn: bb needs the turn opened after its own request, or it tags the prompt "Steer". */
   buffered?: PrimeEvent[][];
-  startTimer?: ReturnType<typeof setTimeout>;
   /** While an adopted session's history is being shown: the live session's events, kept back until it is done. */
   hold?: [PrimeEvent[], boolean][];
   /** The history prompt bb was asked to show, resolved with the request id of the turn bb sends back for it. */
@@ -160,11 +155,7 @@ type Interactions = ReturnType<typeof createInteractionRequester>;
 const same = (text: string): string => text.replace(/\s+/g, " ").trim();
 const HEALTH_PROBE_MS = 4000;
 const HISTORY_TURN_MS = 20_000;
-const START_WAIT_MS = 5000;
 const ADOPTED_REWRITE_NOTICE = "This session is run by another client; edit/clear here does not change it.";
-const RUN_END_GRACE_MS = 400;
-const WATCHDOG_MS = 5000,
-  WATCHDOG_PROBE_MS = 4000;
 const ATTACH = ["attach_snapshot", "event_sequence"];
 /**
  * The daemon this bridge was written against: `daemon_hello.schemaRevision` (pa-types DAEMON_SCHEMA_REVISION) names the
@@ -296,6 +287,8 @@ export class PrimeBridge {
     private interactions: Interactions,
     private tell: Tell,
     readonly isLive: ThreadIsLive,
+    /** How the bridge asks the plugin server for something (`bb prime ...`). */
+    private bb: (args: string[]) => Promise<unknown> = (args) => runBb(args, "", SHOW_TIMEOUT_MS),
   ) {
     daemon.onClose(() => {
       this.catalog = undefined;
@@ -311,7 +304,10 @@ export class PrimeBridge {
       (s, events) => this.emit(s, s, events),
       () => {
         childRosterChanged(this);
-        for (const s of this.sessions.values()) void this.driveChildren(s);
+        for (const s of this.sessions.values()) {
+          this.factsChanged(s.claim.bbThreadId);
+          void this.driveChildren(s);
+        }
       },
     );
   }
@@ -319,9 +315,28 @@ export class PrimeBridge {
     return this.feed.working(childId);
   }
 
+  /** A thread's panel facts changed in the daemon (goal, cost, heartbeats, harness): `bb prime changed` makes the server refresh the reads that show them. One call per quiet moment, so a busy run is not a stream of processes. */
+  private readonly factsPending = new Map<string, ReturnType<typeof setTimeout>>();
+  private factsChanged(thread: string): void {
+    if (this.factsPending.has(thread)) return;
+    const timer = setTimeout(() => {
+      this.factsPending.delete(thread);
+      void this.bb(["prime", "changed", thread]).catch(() => undefined);
+    }, FACTS_DEBOUNCE_MS);
+    timer.unref();
+    this.factsPending.set(thread, timer);
+  }
+
+  /** `bb prime rebind`: bb binds the thread to this process with a hidden message, which the child thread answers by itself. */
+  rebind(thread: string): void {
+    void this.bb(["prime", "rebind", thread]).catch((error: unknown) =>
+      log(`could not bind child thread ${thread}: ${error instanceof Error ? error.message : String(error)}`),
+    );
+  }
+
   private readonly childThreads = new Map<string, string>();
-  /** When a subagent's thread was last looked for and not found: bb may not have made it yet, but each look is a CLI process. */
-  private readonly childThreadMisses = new Map<string, number>();
+  /** Subagents whose bb thread was looked for and not found: bb starts a thread the server spawns by itself, so a miss is not retried (each look is a CLI process). Cleared when the parent attaches again. */
+  private readonly childThreadMisses = new Set<string>();
   private readonly driving = new Set<string>();
   /** Every working subagent of an attached session shows in its bb child thread, whether or not bb has opened that thread. */
   private async driveChildren(s: Session): Promise<void> {
@@ -342,8 +357,7 @@ export class PrimeBridge {
   private async childThread(s: Session, child: ChildSnapshot): Promise<string | undefined> {
     const known = this.childThreads.get(child.id);
     if (known) return known;
-    if (!child.sessionName || Date.now() - (this.childThreadMisses.get(child.id) ?? 0) < CHILD_THREAD_RETRY_MS)
-      return undefined;
+    if (!child.sessionName || this.childThreadMisses.has(child.id)) return undefined;
     const listed = JSON.parse(
       await runBb(
         ["thread", "list", "--parent-thread", s.claim.bbThreadId, "--json", "--limit", "200"],
@@ -351,16 +365,22 @@ export class PrimeBridge {
         SHOW_TIMEOUT_MS,
       ),
     ) as { id: string; title: string | null; status?: string }[];
-    // A thread in error is bound to a dead process (the server replaces it); the live one is the newer thread with the same title.
-    const found = listed.find((t) => t.status !== "error" && t.title?.startsWith(`${child.sessionName}: `));
+    const found = listed.find((t) => t.title?.startsWith(`${child.sessionName}: `));
     if (found) this.childThreads.set(child.id, found.id);
-    else this.childThreadMisses.set(child.id, Date.now());
+    else this.childThreadMisses.add(child.id);
     return found?.id;
   }
   private readonly feed: Projection<Session>;
-  private readonly slices = new SliceCoalescer((thread, deltas) =>
-    this.notify("thread/delta", { threadId: thread, deltas }),
-  );
+  private readonly slices = new SliceChanges();
+
+  /** A run held at `agent_end` ends when the daemon says nothing is running or queued: the reply to `get_state`, the event that stands in for a clock. */
+  private async settleEnd(s: Session, stream: Stream): Promise<void> {
+    const state = await this.daemon
+      .request({ type: "get_state", activeSessionId: stream.activeId })
+      .catch(() => undefined);
+    if (stream.adapter.pendingEnd && stateIsIdle(state, stream.adapter.endedByAbort))
+      this.emit(s, stream, stream.adapter.flushEnd());
+  }
 
   /** A worker replacement rebinds the session; a closed worker loses it (and a closed child's card). */
   private onDaemonFrame(frame: Frame): void {
@@ -375,6 +395,8 @@ export class PrimeBridge {
         ]);
       return;
     }
+    if (frame.type === "heartbeats_changed")
+      for (const s of this.sessions.values()) this.factsChanged(s.claim.bbThreadId);
     if (frame.type !== "session_closed" && frame.type !== "session_binding") return;
     const id = String(frame.type === "session_closed" ? frame.activeSessionId : frame.previousActiveSessionId);
     for (const s of this.sessions.values()) {
@@ -440,11 +462,10 @@ export class PrimeBridge {
       }
     })());
   }
-  /** The plugin's state slices are coalesced (src/bridge/coalesce.ts); everything else leaves at once. */
+  /** A state slice leaves only when its value changed (src/bridge/coalesce.ts); everything else leaves at once. */
   deltas(threadId: string, deltas: ThreadDelta[]): void {
-    const immediate = deltas.filter((d) => !isSliceDelta(d));
-    if (immediate.length) this.notify("thread/delta", { threadId, deltas: immediate });
-    for (const delta of deltas) if (isSliceDelta(delta)) this.slices.push(threadId, delta);
+    const send = deltas.filter((d) => !isSliceDelta(d) || this.slices.changed(threadId, d));
+    if (send.length) this.notify("thread/delta", { threadId, deltas: send });
   }
   private session(thread: string, handle: string): Session {
     const s = this.sessions.get(thread);
@@ -1295,6 +1316,7 @@ export class PrimeBridge {
         payload: { commands: await this.commands(s.activeId) },
       },
     ]);
+    this.childThreadMisses.clear();
     void this.feed.attach(s).finally(() => void this.driveChildren(s));
     const { schemaRevision, appVersion } = this.daemon;
     if (
@@ -1413,6 +1435,8 @@ export class PrimeBridge {
     if (frame.activeSessionId !== stream.activeId) return;
     const events = stream === s ? dropReportedDiffs(stream.adapter.apply(frame), s.edits) : stream.adapter.apply(frame);
     if (stream === s) this.feed.onSessionEvent(s, frame);
+    if (stream === s && (frame.event.type === "goal_update" || events.some((e) => FACT_EVENTS.has(e.type))))
+      this.factsChanged(s.claim.bbThreadId);
     if (stream === s && frame.event.type === "rlm_child_update") {
       const record = childSnapshot.safeParse(frame.event.child);
       if (record.success) {
@@ -1421,10 +1445,10 @@ export class PrimeBridge {
       }
     }
     this.emit(s, stream, events);
-    if (stream === s && s.adapter.pendingEnd)
-      setTimeout(() => this.emit(s, s, s.adapter.flushEnd()), RUN_END_GRACE_MS).unref();
+    if (stream.adapter.pendingEnd) void this.settleEnd(s, stream);
     if (stream === s) {
-      if (events.some((e) => e.type === "tool.close" && e.details?.bashCommands)) void this.feed.pollShells(s);
+      if (events.some((e) => (e.type === "tool.close" && e.details?.bashCommands) || e.type === "run.completed"))
+        void this.feed.pollShells(s);
       return;
     }
     const child = stream as Child;
@@ -1459,8 +1483,6 @@ export class PrimeBridge {
   /** A prompt typed in another client becomes the user's own message in bb by sending it to the thread as a steer, which bb shows as a message from the user and sends back to this bridge. */
   /** bb took the prompt (or did not): the turn of the other client opens now, with what came after it. */
   private startBuffered(s: Session, accepted?: string): void {
-    clearTimeout(s.startTimer);
-    s.startTimer = undefined;
     const run = s.adapter.activeRun;
     const later = (s.buffered ?? []).flat();
     s.buffered = undefined;
@@ -1471,14 +1493,22 @@ export class PrimeBridge {
   private async echo(s: Session, text: string, run: string, mode: "steer" | "auto"): Promise<void> {
     s.echoes.push(same(text));
     await s.queue;
+    let queued = false;
     const failed = await this.tell(s.claim.bbThreadId, text, mode, {
       model: s.applied.model,
       level: s.applied.level,
     }).then(
-      () => undefined,
+      (said) => {
+        // bb holds a message it cannot dispatch yet (its concurrency limit, a busy workspace): the echo may be far off, so the run is shown now.
+        queued = typeof said === "string" && /\bqueued\b/i.test(said);
+        return undefined;
+      },
       (error: unknown) => (error instanceof Error ? error.message : String(error)),
     );
-    if (failed === undefined) return;
+    if (failed === undefined) {
+      if (queued && s.adapter.awaitingEcho) this.startBuffered(s);
+      return;
+    }
     log(`could not show a prompt as a user message: ${failed}`);
     // bb refused the tell, so no turn is coming back for it: the same text typed in bb later is a new prompt.
     const pending = s.echoes.indexOf(same(text));
@@ -1497,40 +1527,15 @@ export class PrimeBridge {
     );
   }
   /** Probe the daemon while a run is open. A killed supervisor can leave the socket open (its workers hold it), so no close event ever comes; the thread would stay "running" for as long as the daemon is down. */
-  private guard(s: Session): void {
-    if (s.adapter.activeRun) s.watchdog ??= setInterval(() => void this.probe(s), WATCHDOG_MS).unref();
-    else if (s.watchdog) {
-      clearInterval(s.watchdog);
-      s.watchdog = undefined;
-    }
-  }
-  private async probe(s: Session): Promise<void> {
-    if (!s.adapter.activeRun) return this.guard(s);
-    try {
-      await Promise.race([
-        this.daemon.request({ type: "get_state", activeSessionId: s.activeId }, { timeoutMs: WATCHDOG_PROBE_MS }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new DaemonError("timeout", "probe")), WATCHDOG_PROBE_MS).unref(),
-        ),
-      ]);
-      s.probeMisses = 0;
-    } catch (error) {
-      if (error instanceof DaemonError && error.code === "rejected") return void (s.probeMisses = 0); // it answered: it is alive
-      if ((s.probeMisses = (s.probeMisses ?? 0) + 1) < 2) return; // one slow answer is not a dead daemon
-      s.probeMisses = 0;
-      this.lost(s);
-      this.guard(s);
-    }
-  }
 
   /** The main stream's run.completed carries the checkpoint (the turn's last assistant entry id). While an adopted session's history plays, the live session's events wait in `hold`. */
   private emit(s: Session, stream: Stream, events: PrimeEvent[], lookup = true, now = false): void {
+    events = events.filter((e) => e.type !== "delegation" || !isRefineWorker(e.label));
     if (!events.length) return;
     if (stream === s && s.hold && !now) {
       s.hold.push([events, lookup]);
       return;
     }
-    if (stream === s) this.guard(s);
     if (stream === s) {
       const waiting = s.adapter.awaitingEcho;
       events = events.filter((e) => {
@@ -1545,12 +1550,9 @@ export class PrimeBridge {
       if (waiting) {
         s.buffered ??= [];
         s.buffered.push(events.filter((e) => e.type !== "user.message"));
-        s.startTimer ??= setTimeout(() => this.startBuffered(s), START_WAIT_MS).unref();
         return;
       }
     }
-    if (stream === s && events.some((e) => e.type === "run.completed"))
-      this.enqueue(s, () => (this.slices.flush(s.claim.bbThreadId), []));
     this.enqueue(s, async () => {
       const done = stream === s ? events.findIndex((e) => e.type === "run.completed") : -1;
       if (done !== -1 && lookup) {
@@ -1599,7 +1601,8 @@ export class PrimeBridge {
           s.children.delete(activeId);
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        // The worker says it is ready by a roster change; the bound only keeps a silent daemon from holding the attach for ever.
+        await this.daemon.nextFrame((frame) => frame.type === "roster_update", ATTACH_WAIT_MS);
       }
     }
     if (s.children.get(activeId) !== child) return;
@@ -1634,10 +1637,11 @@ export class PrimeBridge {
     }
   }
   private async release(s: Session): Promise<void> {
-    clearInterval(s.watchdog);
     s.unsubscribe();
     this.feed.release(s);
-    this.slices.flush(s.claim.bbThreadId);
+    this.slices.forget(s.claim.bbThreadId);
+    clearTimeout(this.factsPending.get(s.claim.bbThreadId));
+    this.factsPending.delete(s.claim.bbThreadId);
     s.tools?.close();
     this.toolCalls.resolvePendingToolCalls(s, "bb thread session closed");
     this.sessions.delete(s.claim.bbThreadId);
@@ -1702,7 +1706,6 @@ export class PrimeBridge {
         () => true,
         async (first: unknown) => {
           log(`could not attach ${method} again, retrying: ${first instanceof Error ? first.message : String(first)}`);
-          await new Promise((resolve) => setTimeout(resolve, RESTORE_RETRY_MS));
           return attach().then(
             () => true,
             (error: unknown) => {
@@ -1731,7 +1734,7 @@ type Tell = (
   text: string,
   mode: "steer" | "auto",
   options: { model?: string; level?: string },
-) => Promise<void>;
+) => Promise<string | void>;
 const BB_CLI = join(homedir(), ".bb", "bin", "bb");
 const SHOW_TIMEOUT_MS = 10_000;
 const LOST_LINK_NOTICE = "bb lost the link to this session. Send a message to reconnect.";
@@ -1754,8 +1757,8 @@ function runBb(args: string[], stdin = "", timeoutMs?: number): Promise<string> 
     cli.stdin.end(stdin);
   });
 }
-const tellThread: Tell = async (threadId, text, mode, options) => {
-  await runBb(
+const tellThread: Tell = async (threadId, text, mode, options) =>
+  runBb(
     [
       "thread",
       "tell",
@@ -1769,7 +1772,7 @@ const tellThread: Tell = async (threadId, text, mode, options) => {
     ],
     text,
   );
-};
+
 /** Whether the bb thread is still open and no server move is stopping it: bb marks a thread archived or deleted before it stops it, and the stop reaches the provider without saying why, so this tells the Stop button from archive, delete and server move. "unknown" when bb could not be asked. */
 const threadIsLive: ThreadIsLive = async (threadId) => {
   try {
@@ -1783,21 +1786,13 @@ const threadIsLive: ThreadIsLive = async (threadId) => {
   }
 };
 
-const threadPresence = async (threadId: string): Promise<Presence> => {
-  try {
-    const shown = JSON.parse(await runBb(["thread", "show", threadId, "--json"], "", SHOW_TIMEOUT_MS));
-    return shown?.thread?.deletedAt ? "deleted" : "present";
-  } catch (error) {
-    return /not found|404/i.test(error instanceof Error ? error.message : "") ? "deleted" : "unknown";
-  }
-};
-
 /** The bridge's logic: everything a process does for bb except owning its binding (see logic-contract.ts). */
 export function createPrimeLogic(
   daemon: DaemonClient,
   write: (line: string) => void,
   tell: Tell = tellThread,
   isLive: ThreadIsLive = threadIsLive,
+  bb?: (args: string[]) => Promise<unknown>,
 ): BridgeLogic {
   const io = createBridgeIo<{ jsonrpc: "2.0"; id?: string; method: string; params: unknown } | BridgeToolCallRequest>({
     write,
@@ -1811,6 +1806,7 @@ export function createPrimeLogic(
     interactions,
     tell,
     isLive,
+    bb,
   );
   const handleLine = createBridgeLineHandler({
     handleParsedMessage(raw) {
@@ -1848,10 +1844,6 @@ export function createPrimeLogic(
       bridge.dataDir = context.dataDir;
       bridge.claims = new ClaimStore(join(context.dataDir, "claims"));
       if (context.handover) return;
-      void sweepClaims(context.dataDir, bridge.claims, threadPresence, (thread) => bridge.hasSession(thread)).then(
-        (removed) => removed && log(`removed ${removed} link records of deleted bb threads`),
-        (error: unknown) => log(`link record sweep failed: ${String(error)}`),
-      );
     },
     idle: () => bridge.idle(),
     state: () => bridge.state(),
@@ -1888,9 +1880,10 @@ export function createPrimeBridgeEntry(
 export { LOGIC_CONTRACT };
 export const createLogic: LogicFactory = (host) => createPrimeLogic(new DaemonClient(), (line) => host.write(line));
 
-const HANDOVER_CHECK_MS = 5000;
-const RESTORE_RETRY_MS = 500;
-const CHILD_THREAD_RETRY_MS = 15_000;
+/** Events after which the cost rows, the goal, the heartbeats or the harness may have changed. */
+const FACT_EVENTS = new Set(["message.usage", "compaction.ended", "run.completed", "notice"]);
+const ATTACH_WAIT_MS = 2000;
+const FACTS_DEBOUNCE_MS = 1500;
 /** The entry bb loads: a shim that keeps this process (and bb's bindings to it) across plugin updates. */
 function createShimEntry() {
   const shim = new BridgeShim({ factory: createLogic, buildId: ownBuildId(), write: stdout, log });
@@ -1900,7 +1893,7 @@ function createShimEntry() {
   };
   return experimental_defineProviderBridge({
     handleLine: (line) => shim.handleLine(line),
-    start: (context) => shim.start(context, HANDOVER_CHECK_MS),
+    start: (context) => shim.start(context),
     onClose: close,
     onSigterm: close,
     onSigint: close,

@@ -197,6 +197,17 @@ export function previewBashCommand(command: string): CodePreview {
 
 // ---- python ----
 
+/** A statement that only moves the agent along (end the turn, read the inbox, sleep, poll a handle): never what a cell is about. */
+export function isPlumbingStatement(line: string): boolean {
+  const t = line.trim();
+  return (
+    /^(?:await\s+)?rlm\.end_turn\s*\(\s*\)$/.test(t) ||
+    /^(?:\w+\s*=\s*)?(?:await\s+)?rlm\.inbox\.(?:read|count)\s*\(/.test(t) ||
+    /^(?:await\s+)?asyncio\.sleep\s*\(/.test(t) ||
+    /^print\s*\(\s*\w+(?:\.\w+)*\.(?:poll|tail|output|running|handle|done|status)\b/.test(t)
+  );
+}
+
 function isSkippablePythonLine(line: string): boolean {
   const trimmed = line.trim();
   return trimmed.length === 0 || isCommentLine(trimmed) || /^\s*(?:import\s+\S|from\s+\S+\s+import\s+)/.test(trimmed);
@@ -293,7 +304,13 @@ function pythonPreviewLine(lines: string[], index: number, paths: Map<string, st
 function pythonLineScore(lines: string[], index: number, paths: Map<string, string>): number {
   const line = lines[index] ?? "";
   const trimmed = line.trim();
-  if (isSkippablePythonLine(line) || /^\s*@/.test(trimmed) || /^[)\]},;\s]+(?:#.*)?$/.test(trimmed)) return -1;
+  if (
+    isPlumbingStatement(line) ||
+    isSkippablePythonLine(line) ||
+    /^\s*@/.test(trimmed) ||
+    /^[)\]},;\s]+(?:#.*)?$/.test(trimmed)
+  )
+    return -1;
   if (pythonFileOperation(line, paths) !== undefined) return 95;
   if (pythonSubprocessCommand(line) !== undefined) return 90;
   if (/^\s*if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(line)) return 70;
@@ -406,6 +423,34 @@ export function pythonStatementLines(code: string): string[] {
   return lines;
 }
 
+/** The code with every string literal's body blanked (quotes and line breaks stay): what is left are the calls the cell really makes. */
+export function maskStringLiterals(code: string): string {
+  let out = "";
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i]!;
+    if (ch === "#") {
+      const nl = code.indexOf("\n", i);
+      const end = nl < 0 ? code.length : nl;
+      out += " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = code.startsWith(ch.repeat(3), i) ? ch.repeat(3) : ch;
+      const prefix = code[i - 1];
+      const scan = scanPythonStringLiteral(code, i + quote.length, quote, prefix === "r" || prefix === "R");
+      const bodyEnd = scan.closed ? scan.end - quote.length : scan.end;
+      out += quote + code.slice(i + quote.length, bodyEnd).replace(/[^\n]/g, " ") + (scan.closed ? quote : "");
+      i = scan.end;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 /** The value of a whole python string literal (any quoting, prefix r allowed), or undefined when the text is anything else. */
 export function pythonStringLiteral(text: string): string | undefined {
   const m = /^([rR]?)("""|'''|"|')/.exec(text.trim());
@@ -445,7 +490,11 @@ export function previewPythonCode(code: string): CodePreview {
       bestScore = score;
     }
   }
-  if (bestIndex === undefined || bestScore < 0) return pythonPreview("");
+  if (bestIndex === undefined || bestScore < 0) {
+    // A cell of plumbing only is still named by its first statement (a parked `asyncio.sleep(60)`).
+    const plumbing = lines.find((line) => isPlumbingStatement(line));
+    return pythonPreview(plumbing ? descriptor(plumbing.trim()) : "");
+  }
   const previewIndex = pythonPreviewIndex(lines, bestIndex);
   // Keep the original tail for multiline commands, excluding any preceding string continuation.
   const joined = [lines[previewIndex] ?? "", ...rawLines.slice(previewIndex + 1)].join("\n");

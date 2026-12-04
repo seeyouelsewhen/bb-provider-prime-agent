@@ -1,4 +1,5 @@
 // Portions adapted from bb Codex delta pipeline. MIT; see NOTICE.
+import { briefTitle, splitLabel } from "./delegation-label.js";
 import {
   ZERO_TOKEN_USAGE,
   addTokenUsage,
@@ -120,12 +121,30 @@ function breakdown(usage: TokenUsage): ThreadEventTokenUsageBreakdown {
  * every key carries `parentRef`, and run/item ids are prefixed so they cannot collide with the parent's.
  * Tool-result images are rendered as `imageView` rows under the tool when an `imageDir` is given, dropped otherwise.
  */
+/** `rlm.end_turn` called as a tool (it is a kernel function): the model recovers from the refusal, so the row is hidden when it can be and muted when bb shows it anyway. */
+const plumbingTool = (name: string): { presentation: ThreadEventItemPresentation } | {} =>
+  name === "rlm.end_turn"
+    ? {
+        presentation: {
+          label: { pending: "Ending turn", completed: "Ended turn" },
+          icon: { glyph: "Clock" },
+          tint: { dark: "#71717a", light: "#a1a1aa" },
+          suppress: true,
+        },
+      }
+    : {};
+
+/** 238000 -> "238k". */
+const compactCount = (n: number): string => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+
 export class PrimeEventTranslator {
   private runs = new Set<string>();
   private items = new Map<string, { run: string; id: string; item: DeltaItemShape; code?: string }>();
   private delegations = new Map<string, DelegationShape>();
   private total = ZERO_TOKEN_USAGE;
   private background_ = new Set<string>();
+  /** The turn each open background task began in. */
+  private readonly backgroundTurns = new Map<string, string>();
   private bashOutput = new Map<string, string>();
   private bashCommand = new Map<string, string>();
   private compacting = false;
@@ -315,7 +334,15 @@ export class PrimeEventTranslator {
         event.name === "python_repl" ? cellView({ code: cellCode(event.args), status: "running" }) : undefined;
       const item: DeltaItemShape = cell?.item ?? { type: "tool", tool: event.name, args: event.args };
       this.items.set(mapKey, { run: providerTurnId, id, item, code: cellCode(event.args) });
-      return [{ kind: "item.open", key, item, ...(cell ? { presentation: cell.presentation } : {}), providerTurnId }];
+      return [
+        {
+          kind: "item.open",
+          key,
+          item,
+          ...(cell ? { presentation: cell.presentation } : plumbingTool(event.name)),
+          providerTurnId,
+        },
+      ];
     }
     if (event.type === "tool.progress") {
       if (!prior) throw new Error("Gateway tool has no open item");
@@ -378,6 +405,7 @@ export class PrimeEventTranslator {
       kind: "item.close",
       key,
       item: { type: "tool", tool: event.name, result: event.result, ...failed },
+      ...plumbingTool(event.name),
       status: event.status,
       ...(event.result !== undefined ? { resultText: event.result } : {}),
       ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
@@ -408,7 +436,7 @@ export class PrimeEventTranslator {
           item: { type: "compaction" },
           presentation: {
             label: { pending: "Compacting context", completed: "Compacted context" },
-            icon: { glyph: "Sparkles" },
+            icon: { glyph: "Layers" },
             ...(title ? { title: title.slice(0, 160) } : {}),
           },
           ...ref,
@@ -422,11 +450,25 @@ export class PrimeEventTranslator {
       ? `${event.tokensBefore === undefined ? "" : `Compacted from ${event.tokensBefore} tokens\n\n`}${event.summary}`
       : undefined;
     const resultText = event.error ?? summary;
+    const tokens = event.tokensBefore === undefined ? undefined : `${compactCount(event.tokensBefore)} tokens`;
+    const presentation: ThreadEventItemPresentation = {
+      label: {
+        pending: "Compacting context",
+        completed: status === "failed" ? "Compaction failed" : "Compacted context",
+      },
+      icon: { glyph: "Layers" },
+      ...(status === "failed" && event.error
+        ? { title: `\u00b7 ${event.error.split("\n", 1)[0]!.slice(0, 120)}` }
+        : tokens
+          ? { title: `\u00b7 ${tokens}` }
+          : {}),
+    };
     const out: ThreadDelta[] = [
       {
         kind: "item.close",
         key,
         item: { type: "compaction" },
+        presentation,
         status,
         ...(resultText ? { resultText } : {}),
         ...turn,
@@ -465,9 +507,13 @@ export class PrimeEventTranslator {
     if (event.type === "background.open") {
       if (this.background_.has(event.taskId)) return [];
       this.background_.add(event.taskId);
+      if (run) this.backgroundTurns.set(event.taskId, run);
       return [{ kind: "item.open", key, item: shape("pending"), ...turn }];
     }
     if (!this.background_.delete(event.taskId)) return [];
+    // bb matches a close to its open by the turn too: the task ends in the turn it began in, however much later the daemon says so.
+    const openedIn = this.backgroundTurns.get(event.taskId);
+    this.backgroundTurns.delete(event.taskId);
     return [
       {
         kind: "item.close",
@@ -476,7 +522,7 @@ export class PrimeEventTranslator {
         status: event.status,
         ...(event.output ? { resultText: event.output } : {}),
         ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
-        ...turn,
+        ...(openedIn ? { providerTurnId: openedIn } : turn),
       },
     ];
   }
@@ -526,14 +572,20 @@ export class PrimeEventTranslator {
       },
     ];
   }
-  /** One displayed custom row as one finished item in its run; outside a run there is no turn to put it in, so it is a thread warning. */
+  /** One displayed custom row as one finished item in its run; between turns it joins the open or the last turn; only a warning stays a thread warning. */
   private notice(event: Extract<PrimeEvent, { type: "notice" }>): ThreadDelta[] {
     const run =
       event.runHandle && this.runs.has(this.scoped(event.runHandle)) ? this.scoped(event.runHandle) : undefined;
-    if (!run)
-      return this.scope
-        ? []
-        : [{ kind: "provider.warning", summary: event.title, ...(event.text ? { details: event.text } : {}) }];
+    if (!run && this.scope) return [];
+    // A real warning stays one; any other row that arrives between turns joins the turn that is open or the last one.
+    if (!run && event.glyph === "TriangleAlert")
+      return [
+        {
+          kind: "provider.warning",
+          summary: event.headline ? `${event.title} \u00b7 ${event.headline}` : event.title,
+          ...(event.text ? { details: event.text } : {}),
+        },
+      ];
     const parentRef = this.scope;
     const key: DeltaItemKey = {
       providerItemId: this.scoped(`notice:${event.id}`),
@@ -542,16 +594,19 @@ export class PrimeEventTranslator {
     const failed = event.failed === true;
     const item: DeltaItemShape = {
       type: "tool",
-      tool: event.customType,
+      tool: event.tool ?? event.customType,
+      ...(event.args ? { args: event.args } : {}),
       ...(event.text ? { result: event.text } : {}),
-      ...(failed ? { error: event.title } : {}),
+      ...(failed ? { error: event.headline ? `${event.title}: ${event.headline}` : event.title } : {}),
     };
     const presentation = {
       label: { pending: event.title, completed: event.title },
       icon: { glyph: event.glyph },
+      ...(event.headline ? { title: `\u00b7 ${event.headline}` } : {}),
+      ...(event.tint ? { tint: event.tint } : {}),
     };
     return [
-      { kind: "item.open", key, item: { ...item, result: undefined }, presentation, providerTurnId: run },
+      { kind: "item.open", key, item: { ...item, result: undefined }, presentation, ...this.turnRef(run) },
       {
         kind: "item.close",
         key,
@@ -560,7 +615,7 @@ export class PrimeEventTranslator {
         status: failed ? "failed" : "completed",
         ...(event.text ? { resultText: event.text } : {}),
         ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
-        providerTurnId: run,
+        ...(run ? { providerTurnId: run } : {}),
       },
     ];
   }
@@ -573,13 +628,20 @@ export class PrimeEventTranslator {
       background: true,
       ...(event.summary ? { summary: event.summary } : {}),
     };
+    const { name, brief } = splitLabel(event.label);
+    const sentence = briefTitle(brief);
+    const presentation: ThreadEventItemPresentation = {
+      label: { pending: name, completed: name },
+      icon: { glyph: "UserRound" },
+      ...(sentence ? { title: `\u00b7 ${sentence}` } : {}),
+    };
     if (event.status === "running") {
       if (this.delegations.has(event.itemId)) return [{ kind: "item.progress", key, snapshot: item }];
       this.delegations.set(event.itemId, item);
-      return [{ kind: "item.open", key, item, ...this.turnRef(event.runHandle) }];
+      return [{ kind: "item.open", key, item, presentation, ...this.turnRef(event.runHandle) }];
     }
     this.delegations.delete(event.itemId);
-    return [{ kind: "item.close", key, item, status: event.status }];
+    return [{ kind: "item.close", key, item, presentation, status: event.status }];
   }
   /** Live child activity on an open card; the status transitions still come through `delegation` events. */
   delegationProgress(itemId: string, summary: string): ThreadDelta[] {

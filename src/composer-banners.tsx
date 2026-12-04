@@ -16,9 +16,11 @@ import { duration } from "./ui/format.js";
 const title = (goal: Goal) =>
   [
     goal.status === "active" ? "Goal" : `Goal ${goal.status.replace(/_/g, " ")}`,
-    `${goal.tokensUsed.toLocaleString()} tokens`,
+    goal.tokensUsed > 0 ? `${goal.tokensUsed.toLocaleString()} tokens` : undefined,
     duration(goal.timeUsedSeconds * 1000),
-  ].join(" · ");
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
 function GoalCard({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof primeAppContract>();

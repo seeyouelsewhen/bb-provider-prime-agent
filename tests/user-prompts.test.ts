@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DaemonEventAdapter } from "../src/bridge/daemon-events.js";
+import { DaemonEventAdapter, stateIsIdle } from "../src/bridge/daemon-events.js";
 import type { SessionEvent } from "../src/bridge/daemon-client.js";
 import type { TranscriptMessage } from "../src/daemon-schemas.js";
 import { PrimeEventTranslator } from "../src/delta-translation.js";
@@ -142,12 +142,17 @@ describe("user prompts of a session another client wrote", () => {
     adapter.startRun();
     expect(adapter.apply(frame(3, { type: "agent_end" }))).toEqual([]);
     expect(adapter.pendingEnd).toBe(true);
-    adapter.apply(frame(3, { type: "session_action_update" }));
+    // an update that says a turn is preparing keeps it held; one that says nothing follows would end it
+    adapter.apply(frame(3, { type: "session_action_update", actions: { queuedCount: 0, active: { kind: "turn" } } }));
     expect(adapter.pendingEnd).toBe(true);
     expect(adapter.apply(frame(4, { type: "agent_start" }))).toEqual([]);
     expect(adapter.activeRun).toBeDefined();
     adapter.apply(frame(5, { type: "agent_end", aborted: true }));
-    expect(adapter.flushEnd()).toMatchObject([{ type: "run.completed", status: "interrupted" }]);
+    expect(
+      adapter.apply(
+        frame(6, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } }),
+      ),
+    ).toMatchObject([{ type: "run.completed", status: "interrupted" }]);
     expect(adapter.activeRun).toBeUndefined();
   });
 
@@ -191,5 +196,32 @@ describe("user prompts of a session another client wrote", () => {
       }),
     );
     expect(closed.some((e) => e.type === "background.open")).toBe(false);
+  });
+});
+
+describe("a held run end and the daemon's state", () => {
+  const idle = { isStreaming: false, sessionActions: { queuedCount: 0, steering: [], followUps: [] } };
+  it("nothing runs or waits ends the run; a stream, a queued steer or a turn starting keeps it", () => {
+    expect(stateIsIdle(idle)).toBe(true);
+    expect(stateIsIdle({ ...idle, isStreaming: true })).toBe(false);
+    expect(stateIsIdle({ ...idle, sessionActions: { queuedCount: 1, steering: ["x"], followUps: [] } })).toBe(false);
+    expect(stateIsIdle({ ...idle, sessionActions: { queuedCount: 0, active: { kind: "turn" } } })).toBe(false);
+  });
+  it("after an abort the daemon suspends its queue, so queued input does not keep the run open; a turn already starting still does", () => {
+    const suspended = { isStreaming: false, sessionActions: { queuedCount: 1, steering: [], followUps: ["later"] } };
+    expect(stateIsIdle(suspended)).toBe(false);
+    expect(stateIsIdle(suspended, true)).toBe(true);
+    expect(
+      stateIsIdle({ ...suspended, sessionActions: { ...suspended.sessionActions, active: { kind: "turn" } } }, true),
+    ).toBe(false);
+  });
+  it("tells that the held run was ended by an abort", () => {
+    const adapter = Object.assign(new DaemonEventAdapter(), { holdForeignStart: true });
+    adapter.apply(frame(1, { type: "agent_start" }));
+    adapter.startRun();
+    adapter.apply(frame(2, { type: "agent_end", aborted: true }));
+    expect(adapter.endedByAbort).toBe(true);
+    adapter.apply(frame(3, { type: "session_action_update", actions: { queuedCount: 0 } }));
+    expect(adapter.endedByAbort).toBe(false);
   });
 });

@@ -216,9 +216,12 @@ export async function cancelSubagent(daemon: DaemonClient, agents: AgentRoster, 
 
 /** The goal of a session, from the daemon's own state; null when the session is not loaded or has none (an idle goal is no goal). */
 export async function sessionGoal(daemon: DaemonClient, sessionId: string): Promise<Goal | null> {
-  const { sessions } = sessionList.parse(await daemon.request({ type: "list" }));
+  // Only loaded sessions have an active id; a row without one is not this session.
+  const { sessions } = z
+    .object({ sessions: z.array(z.object({ sessionId: z.string(), activeSessionId: z.string().optional() }).loose()) })
+    .parse(await daemon.request({ type: "list" }));
   const row = sessions.find((s) => s.sessionId === sessionId);
-  if (!row) return null;
+  if (!row?.activeSessionId) return null;
   const state = z
     .object({ goal: z.unknown().optional() })
     .loose()

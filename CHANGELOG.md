@@ -2,6 +2,16 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.8] - 2026-12-04
+
+- Cleaner threads: messages between agents show as "From <name>" / "To <name>" rows with the text, background-task and
+  heartbeat notices are one short line, and plumbing cells are hidden.
+- One row per subagent, with a short title and a link to its thread.
+- Subagents that keep working after a bb restart show as running in bb again, in the same thread.
+- No more polling: the panels and status update when something changes.
+- Fixes: a stopped run with a queued message no longer stays "running"; a refinement shows as "Memory updated", not a
+  warning.
+
 ## [0.2.7] - 2026-12-04
 
 - Docs: a shorter README. Install details, troubleshooting and compatibility moved to their own pages in `docs/`.

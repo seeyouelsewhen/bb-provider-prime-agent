@@ -7,7 +7,9 @@ import {
   childRosterChanged,
   driveChildThread,
   hasChildThread,
+  releaseChildThreads,
   releaseSettledDriven,
+  REBIND_MARKER,
   type BridgeInternals,
 } from "../src/bridge/child-thread.js";
 import type { DaemonClient, SessionEvent } from "../src/bridge/daemon-client.js";
@@ -18,6 +20,7 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
   const commands: Record<string, unknown>[] = [],
     notices: unknown[] = [],
     deltas: ThreadDelta[] = [],
+    rebinds: string[] = [],
     listeners: ((frame: SessionEvent) => void)[] = [];
   const daemon = {
     async request(command: Record<string, unknown>) {
@@ -79,10 +82,11 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     working: () => owed.working,
     isLive: async () => live.value,
     daemon,
+    rebind: (thread) => rebinds.push(thread),
     notify: (method, params) => notices.push({ method, params }),
     deltas: (_thread, d) => deltas.push(...d),
   };
-  return { bridge, commands, notices, deltas, event };
+  return { bridge, commands, notices, deltas, event, rebinds };
 }
 const options = { permissionMode: "full", envVars: { PRIME_ATTACH_SESSION_ID: "act1" } } as never;
 const start = (thread: string) =>
@@ -166,7 +170,7 @@ describe("child thread", () => {
     await attachChildThread(bridge, turn("thr_p", "req-1", "[marker]"));
     event(8, { type: "agent_start" });
     event(9, { type: "agent_end" });
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    event(9, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
     expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" });
     bridge.owed.working = false;
     childRosterChanged(bridge);
@@ -179,7 +183,7 @@ describe("child thread", () => {
     await attachChildThread(bridge, start("thr_mid"));
     await attachChildThread(bridge, turn("thr_mid", "req-1", "[marker]"));
     event(11, { type: "agent_end" });
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    event(11, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
     expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:11" });
   });
   it("a thread the parent's bridge drives (bb never opened it) shows the owing subagent as waiting, then is let go", async () => {
@@ -374,5 +378,44 @@ describe("daemon contract recording: child-send-while-running.jsonl (documentati
     expect(recorded.find((f) => f.command?.type === "get_last_assistant_text")!.response!.data.text).toContain(
       "answer_text='Sent PROBE-ACK to parent.'",
     );
+  });
+
+  it("a thread this process already hosts is not asked for again by a later attach, and one bb stopped is", async () => {
+    const { bridge, rebinds } = fakeBridge("running");
+    await driveChildThread(bridge, "thr_once", CHILD);
+    await releaseChildThreads(bridge);
+    await driveChildThread(bridge, "thr_once", CHILD);
+    expect(rebinds).toEqual(["thr_once"]);
+    await attachChildThread(bridge, {
+      id: 4,
+      method: "thread/stop",
+      params: { threadId: "thr_once", providerThreadId: CHILD, intent: "release", activeTurnId: null },
+    } as never);
+    await driveChildThread(bridge, "thr_once", CHILD);
+    expect(rebinds).toEqual(["thr_once", "thr_once"]);
+  });
+  it("a thread bb started or resumed here is never asked for", async () => {
+    const { bridge, rebinds } = fakeBridge("running");
+    await attachChildThread(bridge, start("thr_bb"));
+    await releaseChildThreads(bridge);
+    await driveChildThread(bridge, "thr_bb", CHILD);
+    expect(rebinds).toEqual([]);
+  });
+  it("a thread the parent drives is bound by asking bb once; bb's hidden message is answered by the thread and never reaches the subagent", async () => {
+    const { bridge, commands, deltas, rebinds } = fakeBridge("running");
+    await driveChildThread(bridge, "thr_rb", CHILD);
+    expect(rebinds).toEqual(["thr_rb"]);
+    // bb answers the request with thread/resume and then the hidden turn
+    await attachChildThread(bridge, {
+      id: 3,
+      method: "thread/resume",
+      params: { threadId: "thr_rb", providerThreadId: CHILD, cwd: "/", instructionMode: "append", options },
+    } as never);
+    commands.length = 0;
+    const before = deltas.length;
+    await attachChildThread(bridge, turn("thr_rb", "req-rebind", REBIND_MARKER));
+    expect(commands.map((c) => c.type)).not.toContain("send_message");
+    expect(commands.map((c) => c.type)).not.toContain("prompt");
+    expect(deltas.slice(before).map((d) => d.kind)).toContain("input.accepted");
   });
 });

@@ -343,6 +343,20 @@ export class DaemonClient {
     };
   }
 
+  /** Resolves with the next frame (not a response) that `match` accepts, or `undefined` after `timeoutMs`: a retry that waits for the daemon to say something changed, with a bound. */
+  nextFrame(match: (frame: Frame) => boolean, timeoutMs: number): Promise<Frame | undefined> {
+    return new Promise((resolve) => {
+      const done = (frame?: Frame) => {
+        clearTimeout(timer);
+        off();
+        resolve(frame);
+      };
+      const off = this.onFrame((frame) => match(frame) && done(frame));
+      const timer = setTimeout(done, timeoutMs);
+      timer.unref();
+    });
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = new DaemonError("closed");

@@ -35,19 +35,20 @@ describe("noticeView: pa-tui custom_message rows", () => {
         from: { sessionId: "s1", activeSessionId: "aaa111", sessionName: "probe" },
       }),
     );
-    expect(row).toMatchObject({ title: "Agent message \u00b7 \u2193 probe", text: "ready" });
+    expect(row).toMatchObject({ title: "From probe", headline: "ready", text: "ready", glyph: "Mail" });
     expect(
       noticeView(
         custom("agent_message", "x", { id: "a", message: "m", from: { activeSessionId: "aaa111", sessionId: "s" } }),
       )!.title,
-    ).toBe("Agent message \u00b7 \u2193 aaa111");
+    ).toBe("From aaa111");
     expect(noticeView(custom("agent_message", "raw", { id: 1 }))!.title).toBe("[agent_message]");
   });
   it("child exit notices: the child's name and the whole notice text, tied to the child id", () => {
     const text = "[child-exited: no-reply child:echo] done\nLast assistant text: hi";
     expect(noticeView(custom("rlm_child_terminal_notice", text, { childId: "sub-1" }))).toMatchObject({
-      title: "Agent message \u00b7 \u2193 echo",
-      text,
+      title: "From echo",
+      headline: "ended without a reply",
+      text: "done\nLast assistant text: hi",
     });
     expect(
       noticeView(custom("rlm_child_failure", "[child-failed child:echo] boom", { childId: "sub-2" })),
@@ -57,12 +58,6 @@ describe("noticeView: pa-tui custom_message rows", () => {
   });
   it("inbox, shell, cell, factory, heartbeat, goal, kernel and skills rows carry the TUI's labels", () => {
     const title = (m: CustomMessage) => noticeView(m)!.title;
-    expect(title(custom("inbox_notice", "x", { class: "arrival", count: 3 }))).toBe(
-      "Agent inbox \u00b7 3 new messages",
-    );
-    expect(title(custom("inbox_notice", "x", { class: "reminder", count: 1 }))).toBe(
-      "Agent inbox \u00b7 1 unread message",
-    );
     expect(noticeView(custom("async_bash_completion", "t", { pid: 7, command: "c", exitCode: 2 }))).toMatchObject({
       title: "Background shell command failed \u00b7 exit 2",
       failed: true,
@@ -121,25 +116,25 @@ describe("noticeView: pa-tui custom_message rows", () => {
     const row = noticeView(
       custom("refinement_outcome", "x", { summary: "Two edits", scope: "local", refinementId: "refine_1", edits }),
     )!;
-    expect(row.title).toBe("Harness refined");
+    expect(row).toMatchObject({
+      title: "Memory updated",
+      headline: "2 notes changed",
+      glyph: "Sparkles",
+      failed: false,
+    });
     expect(row.text).toBe(
       [
-        "Two edits",
-        "Harness refined \u00b7 2 memories changed \u00b7 Refinement refine_1 \u00b7 local",
-        "",
-        "Created local memory `m1`",
+        "Added: memory T",
         "  why",
-        "  Title: T",
-        "  Description: a",
-        "b",
-        "",
-        "Updated local memory `m2`",
-        "  Title: T",
+        "Updated: memory T",
         "  Description:",
         "    - old",
         "    + new",
+        "",
+        "Two edits",
       ].join("\n"),
     );
+    expect(row.text).not.toMatch(/refine_1|harness/i);
     const failed = noticeView(
       custom("refinement_outcome", "x", {
         summary: "s",
@@ -148,8 +143,8 @@ describe("noticeView: pa-tui custom_message rows", () => {
         edits: [{ action: "delete", kind: "skill", id: "k", applied: false, error: "nope" }],
       }),
     )!;
-    expect(failed).toMatchObject({ title: "Harness refinement failed \u00b7 0/1 edits applied", failed: true });
-    expect(failed.text).toContain("Failed to delete global skill `k`: nope");
+    expect(failed).toMatchObject({ title: "Skills update failed", headline: "0/1 edits applied", failed: true });
+    expect(failed.text).toContain("Could not delete: global skill k (nope)");
   });
 });
 
@@ -176,7 +171,7 @@ describe("custom rows through the adapter and translator", () => {
     expect(deltas.map((d) => d.kind)).toEqual(["turn.open", "item.open", "item.close"]);
     expect(deltas[2]).toMatchObject({
       kind: "item.close",
-      key: { providerItemId: "notice:n3" },
+      key: { providerItemId: "notice:n3.0" },
       item: { type: "tool", tool: "session_slash_command_result", result: "No active goal." },
       presentation: { label: { completed: "No active goal." }, icon: { glyph: "Info" } },
       status: "completed",
@@ -184,10 +179,23 @@ describe("custom rows through the adapter and translator", () => {
       providerTurnId: "g:1",
     });
   });
-  it("outside a run a custom row is a thread warning", () => {
-    expect(run([customFrame(1, custom("inbox_notice", "x", { class: "arrival", count: 2 }))])).toEqual([
-      { kind: "provider.warning", summary: "Agent inbox \u00b7 2 new messages", details: "x" },
+  it("outside a run a warning stays a thread warning, and any other row is a turn of its own that ends at once", () => {
+    expect(run([customFrame(1, custom("model_prompt_error", "bad model"))])).toEqual([
+      { kind: "provider.warning", summary: "bad model", details: "bad model" },
     ]);
+    const deltas = run([
+      customFrame(
+        1,
+        custom("refinement_outcome", "x", {
+          summary: "s",
+          edits: [{ action: "delete", kind: "memory", id: "m", applied: true, before: { title: "T" } }],
+        }),
+      ),
+    ]);
+    expect(deltas.map((d) => d.kind)).toEqual(["turn.open", "item.open", "item.close", "turn.boundary"]);
+    expect(deltas[1]).toMatchObject({
+      presentation: { label: { completed: "Memory updated" }, title: "\u00b7 1 note deleted" },
+    });
   });
   it("a child's exit notice is a top-level row: bb counts rows nested under a card as subagents ('Ran 2 subagents' for one)", () => {
     const deltas = run([
@@ -198,7 +206,7 @@ describe("custom rows through the adapter and translator", () => {
       ),
     ]);
     const close = deltas.at(-1) as { key: { providerItemId: string; parentRef?: string } };
-    expect(close.key).toEqual({ providerItemId: "notice:n2" });
+    expect(close.key).toEqual({ providerItemId: "notice:n2.0" });
   });
   it("a finished child's transcript replays its custom rows in order", () => {
     const adapter = new DaemonEventAdapter(),
@@ -229,9 +237,67 @@ describe("custom rows through the adapter and translator", () => {
     ]);
     expect(deltas.filter((d) => d.kind === "item.close")[0]).toMatchObject({
       key: { providerItemId: "notice:h0" },
-      presentation: { label: { completed: "Agent message \u00b7 \u2193 parent" } },
+      presentation: { label: { completed: "From parent" } },
       resultText: "go",
     });
+  });
+});
+
+describe("inbox notices through the adapter", () => {
+  const msg = (pid: number, exit: number) =>
+    custom(
+      "inbox_notice",
+      `[inbox 10:00 UTC] 1 new message (bash-done); shown below and marked read; total waiting: 0.\n\n[bash-done pid:${pid} exit:${exit}]\n\nCommand: "sleep 9"\nslept`,
+      {
+        class: "arrival",
+        count: 1,
+      },
+    );
+  const open = (adapter: DaemonEventAdapter, translator: PrimeEventTranslator) => {
+    adapter.apply(frame(1, { type: "agent_start" })).forEach((e) => translator.translate(e));
+    translator.translate({ type: "run.started", runHandle: "g:1" });
+    adapter.kernelShells([{ pid: 77, command: "sleep 9", status: "running" }]).forEach((e) => translator.translate(e));
+  };
+  it("a background command that finished well closes its own row and adds no inbox row", () => {
+    const adapter = new DaemonEventAdapter(),
+      translator = new PrimeEventTranslator();
+    open(adapter, translator);
+    const deltas = adapter.apply(customFrame(2, msg(77, 0))).flatMap((e) => translator.translate(e));
+    expect(deltas.map((d) => d.kind)).toEqual(["item.close"]);
+    expect(deltas[0]).toMatchObject({ item: { type: "backgroundTask" }, status: "completed" });
+  });
+  it("a shell the listing already closed leaves nothing for its successful notice to show", () => {
+    const adapter = new DaemonEventAdapter(),
+      translator = new PrimeEventTranslator();
+    open(adapter, translator);
+    adapter.kernelShells([]).forEach((e) => translator.translate(e));
+    expect(adapter.apply(customFrame(2, msg(77, 0))).flatMap((e) => translator.translate(e))).toEqual([]);
+    expect(
+      adapter
+        .apply(customFrame(3, msg(77, 4)))
+        .flatMap((e) => translator.translate(e))
+        .map((d) => d.kind),
+    ).toEqual(["item.open", "item.close"]);
+  });
+  it("a shell listing that still shows the finished command running does not open it again", () => {
+    const adapter = new DaemonEventAdapter(),
+      translator = new PrimeEventTranslator();
+    open(adapter, translator);
+    adapter.apply(customFrame(2, msg(77, 0)));
+    expect(adapter.kernelShells([{ pid: 77, command: "sleep 9", status: "running" }])).toEqual([]);
+  });
+  it("one that failed, or one whose row bb never had, still shows as an inbox row", () => {
+    const adapter = new DaemonEventAdapter(),
+      translator = new PrimeEventTranslator();
+    open(adapter, translator);
+    const failed = adapter.apply(customFrame(2, msg(77, 3))).flatMap((e) => translator.translate(e));
+    expect(failed.map((d) => d.kind)).toEqual(["item.open", "item.close", "item.close"]);
+    expect(failed[1]).toMatchObject({
+      presentation: { label: { completed: "Background command failed" } },
+      status: "failed",
+    });
+    const unknown = adapter.apply(customFrame(3, msg(88, 0))).flatMap((e) => translator.translate(e));
+    expect(unknown[1]).toMatchObject({ presentation: { label: { completed: "Background command finished" } } });
   });
 });
 

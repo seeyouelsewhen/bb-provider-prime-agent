@@ -2,11 +2,11 @@ import { PRIME_NATIVE_ROOTS_DECLARATION } from "./src/native-roots.js";
 import { RenameBackoff } from "./src/rename-backoff.js";
 import { serialPerKey } from "./src/serial.js";
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
-import { deadChildren, type ChildThreadRow } from "./src/dead-children.js";
 import { forkWorkerToUnload, isHiddenFork } from "./src/hidden-fork.js";
 import {
   factsTag,
   primeAppContract,
+  primeHostSignals,
   primePanelContract,
   SESSION_CALLS,
   type SessionCall,
@@ -19,13 +19,12 @@ import {
   resumeSessionPath,
 } from "./src/state.js";
 import { RESUME_SESSION_ENV, SERVICE_TIERS, THINKING_LEVELS } from "./src/bridge/bridge.js";
-import { ATTACH_SESSION_ENV } from "./src/bridge/child-thread.js";
+import { ATTACH_SESSION_ENV, REBIND_MARKER } from "./src/bridge/child-thread.js";
 import { primeCli } from "./src/cli.js";
 import { mergeRosters } from "./src/roster.js";
 import { openThread, type OpenSdk } from "./src/open-thread.js";
 import { containingProject, type ProjectFolder } from "./src/project-index.js";
 import { SessionThreads } from "./src/session-threads.js";
-import { shownRoster, watchRoster } from "./src/roster-watch.js";
 import { registerUsageSource } from "./src/usage-source.js";
 
 export default function plugin(bb: BbPluginApi): void {
@@ -57,7 +56,7 @@ export default function plugin(bb: BbPluginApi): void {
     extensionKinds: primeExtensionKinds,
     ...PRIME_NATIVE_ROOTS_DECLARATION,
   });
-  const host = bb.hosts.experimental_client({ contract: primePanelContract });
+  const host = bb.hosts.experimental_client({ contract: primePanelContract, experimental_signals: primeHostSignals });
   const call = (hostId: string) => ({ hostId, timeoutMs: 30000 });
   /** A bb thread's Prime session and the host it runs on; null while no session is attached. */
   async function resolve(
@@ -170,6 +169,16 @@ export default function plugin(bb: BbPluginApi): void {
     primeCli({
       sessionStats: async (threadId) => forwarders.sessionStats({ threadId }),
       snapshot: async (threadId) => forwarders.snapshot({ threadId }),
+      changed: async (threadId) => {
+        bb.rpc.experimental_invalidate([factsTag(threadId)]);
+      },
+      rebind: async (threadId) => {
+        await bb.sdk.threads.send({
+          threadId,
+          mode: "auto",
+          input: [{ type: "text", text: REBIND_MARKER, visibility: "agent-only", mentions: [] }],
+        });
+      },
     }),
   );
   bb.rpc.register(primeAppContract, {
@@ -221,6 +230,11 @@ export default function plugin(bb: BbPluginApi): void {
       );
       return { machines: machines.filter((m) => m !== null) };
     },
+    async childThread({ threadId, name }) {
+      const children = await bb.sdk.threads.list({ parentThreadId: threadId, limit: 200 });
+      const found = children.filter((t) => t.providerId === "prime" && t.title?.startsWith(`${name}: `));
+      return { threadId: (found.find((t) => t.status !== "error") ?? found[0])?.id ?? null };
+    },
     async sessionAction({ hostId, ...action }) {
       return host.call("sessionAction", action, call(hostId));
     },
@@ -255,39 +269,30 @@ export default function plugin(bb: BbPluginApi): void {
     });
     return child.id;
   }
-  /** After a bb restart a child thread of a running subagent can stay in error, bound to a dead process; a fresh thread takes its place and the dead one is archived. The subagent is never touched. */
-  async function replaceDeadChildThreads(parent: {
-    id: string;
-    projectId: string;
-    environmentId: string | null;
-  }): Promise<void> {
-    const listed = await bb.sdk.threads.list({ parentThreadId: parent.id, limit: 200 });
-    const children: ChildThreadRow[] = [];
-    for (const t of listed.filter((t) => t.providerId === "prime" && t.status === "error")) {
-      const prime = childThreadMetadata(await bb.sdk.threads.getPluginMetadata({ threadId: t.id }));
-      if (prime) children.push({ id: t.id, status: t.status, title: t.title ?? null, prime });
-    }
-    if (!children.length) return;
-    const roster = await readRoster();
-    const key = (sessionId: string) => `revived:${sessionId}`;
-    const last = new Map<string, number>();
-    for (const c of children)
-      last.set(c.prime.sessionId, (await bb.storage.kv.get<number>(key(c.prime.sessionId))) ?? 0);
-    const running = (sessionId: string) =>
-      roster.sessions.some((r) => [r.workerId, r.childId, r.sessionId].includes(sessionId) && r.status === "running");
-    for (const dead of deadChildren(children, running, (id) => last.get(id), Date.now())) {
-      await bb.storage.kv.set(key(dead.prime.sessionId), Date.now());
-      const fresh = await spawnChildThread(
-        parent,
-        dead.prime.sessionId,
-        dead.prime.parentSessionId,
-        dead.title ?? "subagent",
-      );
-      await bb.storage.kv.set(`child:${dead.prime.sessionId}`, fresh);
-      await bb.sdk.threads.archive({ threadId: dead.id });
+  /** The link records of threads bb no longer has go: once when the server starts, and for each thread bb deletes. */
+  async function sweepClaims(): Promise<void> {
+    for (const h of await bb.sdk.hosts.list()) {
+      const ids = await host.call("claimThreads", null, call(h.id)).catch(() => [] as string[]);
+      const present = new Set<string>();
+      for (let i = 0; i < ids.length; i += 200)
+        for (const archived of [false, true])
+          for (const t of await bb.sdk.threads.list({
+            threadIds: ids.slice(i, i + 200),
+            limit: 200,
+            archived,
+            includeHidden: true,
+          }))
+            present.add(t.id);
+      const gone = ids.filter((id) => !present.has(id));
+      if (gone.length) await host.call("forgetClaims", { threadIds: gone }, call(h.id)).catch(() => null);
     }
   }
+  void sweepClaims().catch((error: unknown) => console.info(`prime: claim sweep failed: ${String(error)}`));
   let loggedEvent = false;
+  bb.events.on("thread.deleted", async ({ thread }) => {
+    for (const h of await bb.sdk.hosts.list())
+      await host.call("forgetClaims", { threadIds: [thread.id] }, call(h.id)).catch(() => null);
+  });
   for (const type of ["thread.archived", "thread.deleted"] as const)
     bb.events.on(type, async ({ thread }) => {
       if (!loggedEvent) {
@@ -308,32 +313,9 @@ export default function plugin(bb: BbPluginApi): void {
       if (metadata && resumeSessionPath(metadata)) return;
       await host.call("unloadWorker", { sessionId: target.sessionId }, call(target.hostId)).catch(() => null);
     });
-  // The panel facts of a thread are read, not pushed (a pushed fact is a thread event and makes the app reload the message window):
-  // while a window watches a thread's facts, the server looks for a change and refreshes that read.
-  const watchFacts = (method: "snapshot" | "goal", everyMs: number) =>
-    bb.rpc.experimental_whileWatched(method, async (read, signal) => {
-      const threadId = "input" in read ? (read.input as { threadId?: string } | null)?.threadId : undefined;
-      if (!threadId) return;
-      let last: string | undefined;
-      while (!signal.aborted) {
-        const now = await Promise.resolve(forwarders[method]({ threadId } as never)).then(
-          (value) => JSON.stringify(value),
-          () => undefined,
-        );
-        if (now !== undefined && last !== undefined && now !== last)
-          bb.rpc.experimental_invalidate([factsTag(threadId)]);
-        if (now !== undefined) last = now;
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, everyMs);
-          signal.addEventListener("abort", () => (clearTimeout(timer), resolve(undefined)), { once: true });
-        });
-      }
-    });
-  watchFacts("snapshot", 5000);
-  watchFacts("goal", 3000);
-  bb.rpc.experimental_whileWatched("roster", (_read, signal) =>
-    watchRoster(readRoster, () => bb.rpc.experimental_invalidate(["roster"]), signal, 2000, shownRoster),
-  );
+  // The panel facts of a thread are read, not pushed (a pushed fact is a thread event and makes the app reload the message window).
+  // The bridge, which sees the daemon's events, says when one changed (`bb prime changed`); the host says when the roster did.
+  host.experimental_onSignal("rosterChanged", () => bb.rpc.experimental_invalidate(["roster"]));
 
   bb.providers.experimental_contributeEnv("prime", async ({ threadId }) => {
     if (!threadId) return [];
@@ -377,9 +359,6 @@ export default function plugin(bb: BbPluginApi): void {
         if (done) renames.succeeded(thread.id);
         else renames.failed(thread.id, thread.title);
       }
-      await replaceDeadChildThreads(thread).catch((e: unknown) =>
-        console.info(`prime: dead-child check failed: ${String(e)}`),
-      );
       const cursor = `delegations:${thread.id}`;
       for (let afterSeq = (await bb.storage.kv.get<number>(cursor)) ?? 0; ;) {
         const rows = await bb.sdk.threads.events.list({

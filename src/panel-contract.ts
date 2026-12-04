@@ -147,6 +147,9 @@ function scoped<Key extends "sessionId" | "threadId">(key: Key): Scoped<Key> {
   return Object.fromEntries(entries) as Scoped<Key>;
 }
 
+/** What the host tells the server without being asked: the roster (sessions, their states, spend) changed. */
+export const primeHostSignals = { rosterChanged: { payload: z.null() } } as const;
+
 /** Host entry (per machine): answered next to the prime-agent daemon socket. */
 export const primePanelContract = defineRpcContract({
   roster: { input: z.null(), output: lineageRosterSchema },
@@ -155,6 +158,9 @@ export const primePanelContract = defineRpcContract({
   setDaemonSwitch: { input: switchChangeSchema, output: z.null() },
   /** A hidden fork of another plugin was archived: let its daemon worker go once it is idle and unattached. */
   unloadWorker: { input: z.object({ sessionId: z.string() }), output: z.null() },
+  /** The bb threads this machine keeps a link record for (bridge-data/claims), and removal of the records of threads bb no longer has. */
+  claimThreads: { input: z.null(), output: z.array(z.string()) },
+  forgetClaims: { input: z.object({ threadIds: z.array(z.string()) }), output: z.null() },
   ...scoped("sessionId"),
 });
 /** The tag of a thread's panel facts (snapshot, goal). */
@@ -162,6 +168,11 @@ export const factsTag = (threadId: string): string => `facts:${threadId}`;
 
 /** Server entry (app-facing): resolves a bb thread to its Prime session and host. */
 export const primeAppContract = defineRpcContract({
+  /** The bb thread of a subagent of this thread, found by the subagent's name; null when it has none (yet). */
+  childThread: {
+    input: z.object({ threadId: z.string(), name: z.string().min(1) }),
+    output: z.object({ threadId: z.string().nullable() }),
+  },
   roster: { input: z.null(), output: appRosterSchema, tags: () => ["roster"] },
   bbProjects: {
     input: z.object({ hostId: z.string() }),

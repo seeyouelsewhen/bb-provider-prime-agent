@@ -2,11 +2,10 @@
 // UI-only facts of a thread (cost rows, heartbeats, harness, goal) are not pushed here: bb stores every delta as a thread event and the app reloads the message window per event, so the panels read them through plugin RPC.
 import { type ChildSnapshot, childSnapshot, kernelShells } from "../daemon-schemas.js";
 import type { PrimeEvent } from "../events.js";
-import { childEvent } from "./daemon-events.js";
+import { childEvent, isRefineWorker } from "./daemon-events.js";
 import { AgentRoster } from "../roster.js";
 import type { DaemonClient, SessionEvent } from "./daemon-client.js";
 
-const SHELL_POLL_MS = 5000;
 /** A record that says the subagent ended without error or cancellation. */
 const isDone = (c: ChildSnapshot): boolean => !["running", "error", "failed", "cancelled"].includes(c.status);
 
@@ -15,7 +14,6 @@ export interface FeedSession {
   claim: { bbThreadId: string; providerThreadId: string; sessionFile: string };
   activeId: string;
   adapter: { kernelShells(shells: { pid: number; command: string; status: string }[]): PrimeEvent[] };
-  shellTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface Tracked {
@@ -47,7 +45,9 @@ export class Projection<S extends FeedSession> {
     if (!tracked) return [];
     return [...tracked.children.values()].flatMap((child) => {
       const sessionId = this.agents.child(child.id)?.sessionId;
-      return sessionId && (child.status === "running" || (isDone(child) && this.working(child.id)))
+      return sessionId &&
+        !isRefineWorker(child.sessionName) &&
+        (child.status === "running" || (isDone(child) && this.working(child.id)))
         ? [{ child, sessionId }]
         : [];
     });
@@ -76,7 +76,6 @@ export class Projection<S extends FeedSession> {
   }
   /** The bridge lets go of the session. */
   release(s: S): void {
-    clearTimeout(s.shellTimer);
     this.tracked.delete(s.claim.bbThreadId);
   }
 
@@ -101,16 +100,13 @@ export class Projection<S extends FeedSession> {
     }
   }
 
-  /** The kernel shells of one session as bb background tasks. Polled while one runs. */
+  /** The kernel shells of one session as bb background tasks, read when something says they may have changed: attach, a cell that started a shell, the end of a run. A finished shell also closes with its bash-done notice. */
   async pollShells(s: S): Promise<void> {
-    clearTimeout(s.shellTimer);
     const reply = kernelShells.safeParse(
       await this.daemon.request({ type: "list_kernel_bash", activeSessionId: s.activeId }).catch(() => null),
     );
     if (!reply.success || !this.tracked.has(s.claim.bbThreadId)) return;
     const shells = reply.data.activities;
     this.emit(s, s.adapter.kernelShells(shells));
-    if (shells.some((a) => /^running/i.test(a.status)))
-      s.shellTimer = setTimeout(() => void this.pollShells(s), SHELL_POLL_MS);
   }
 }

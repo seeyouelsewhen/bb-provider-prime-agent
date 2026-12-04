@@ -67,7 +67,7 @@ function setup(
     newest: () => announced,
     ...(busyMs === undefined ? {} : { busyMs }),
   });
-  shim.start({ ...START, dataDir: dir }, 3_600_000);
+  shim.start({ ...START, dataDir: dir });
   return { v1, shim };
 }
 
@@ -130,9 +130,11 @@ describe("the shim swaps the bridge logic without losing the process's threads",
     expect(other.v1.closed).toBe(false);
     expect(other.v1.stale).toBe(1);
 
+    announced = undefined;
     const broken = setup(async () => {
       throw new Error("no such file");
     });
+    announce("two");
     expect(await broken.shim.handover()).toBe("failed");
     expect(broken.v1.closed).toBe(false);
   });
@@ -152,7 +154,7 @@ describe("the shim swaps the bridge logic without losing the process's threads",
       load: async () => ({ LOGIC_CONTRACT, createLogic: () => broken }),
       newest: () => announced,
     });
-    shim.start({ ...START, dataDir: dir }, 3_600_000);
+    shim.start({ ...START, dataDir: dir });
     announce("two");
     expect(await shim.handover()).toBe("failed");
     expect(broken.closed).toBe(true);
@@ -215,7 +217,7 @@ describe("the shim swaps the bridge logic without losing the process's threads",
       load: async (module) => ({ LOGIC_CONTRACT, createLogic: builds[module] }),
       newest: () => announced,
     });
-    shim.start({ ...START, dataDir: dir }, 3_600_000);
+    shim.start({ ...START, dataDir: dir });
     announce("two");
     expect(await shim.handover()).toBe("swapped");
     announce("three");
@@ -223,5 +225,37 @@ describe("the shim swaps the bridge logic without losing the process's threads",
     shim.handleLine("x");
     expect(v2again.lines).toEqual(["x"]);
     expect(v1.lines).toEqual([]);
+  });
+
+  it("looks for a newer build once at start, so a build installed while the process was down is not missed", async () => {
+    announce("two");
+    const v2 = new FakeLogic("v2");
+    const { v1 } = setup(async () => ({ LOGIC_CONTRACT, createLogic: () => v2 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(v1.closed).toBe(true);
+    expect(v2.started).toMatchObject({ handover: true });
+  });
+
+  it("swaps a waiting build when the process becomes idle, with no check on a clock", async () => {
+    const v2 = new FakeLogic("v2");
+    const writes: string[] = [];
+    let write!: (line: string) => void;
+    const v1 = new FakeLogic("v1");
+    const shim = new BridgeShim({
+      factory: (io) => ((write = (line: string) => io.write(line)), v1),
+      buildId: "one",
+      write: (line) => writes.push(line),
+      load: async () => ({ LOGIC_CONTRACT, createLogic: () => v2 }),
+      newest: () => announced,
+    });
+    shim.start({ ...START, dataDir: dir });
+    announce("two");
+    v1.busy = true;
+    expect(await shim.handover()).toBe("busy");
+    v1.busy = false;
+    write("a line bb gets when the run ends");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(writes).toEqual(["a line bb gets when the run ends"]);
+    expect(v2.started).toMatchObject({ handover: true });
   });
 });

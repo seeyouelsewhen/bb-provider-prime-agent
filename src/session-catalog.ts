@@ -6,8 +6,6 @@ import { heartbeatList, sessionList, type SessionSummary } from "./daemon-schema
 import type { LineageRow } from "./panel-contract.js";
 import { type AgentRoster, withoutBbTag } from "./roster.js";
 
-/** Saved sessions have no pushes, so the list is read again after this long. */
-const STALE_MS = 30_000;
 const agentState = (status: string | undefined) => AGENT_STATES.find((s) => s === status) ?? "inactive";
 
 /** The label ladder of the TUI: the name, else the first message (whitespace collapsed), else the folder, else the id. */
@@ -26,7 +24,6 @@ type Jobs = ReturnType<typeof heartbeatList.parse>["heartbeats"];
 export class SessionCatalog {
   private sessions: SessionSummary[] = [];
   private jobs: Jobs = [];
-  private readAt = 0;
   private dirty = true;
   private reading?: Promise<void>;
   constructor(
@@ -39,9 +36,14 @@ export class SessionCatalog {
     });
   }
 
-  /** The rows now; the daemon is asked only when the list is stale or something structural happened. */
+  /** Saved sessions have no push from the daemon: whoever watches the sessions directory says when a file came, went or changed. */
+  markDirty(): void {
+    this.dirty = true;
+  }
+
+  /** The rows now; the daemon is asked only when something structural happened (a roster change, a heartbeat change, a session file change). */
   async rows(): Promise<LineageRow[]> {
-    if (this.dirty || Date.now() - this.readAt > STALE_MS) await this.read();
+    if (this.dirty) await this.read();
     return this.build();
   }
 
@@ -58,7 +60,6 @@ export class SessionCatalog {
         ]);
         this.sessions = list.sessions;
         this.jobs = jobs;
-        this.readAt = Date.now();
       } catch (error) {
         this.dirty = true;
         throw error;

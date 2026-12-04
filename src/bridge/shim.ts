@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, statSync, watch, type FSWatcher } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   LOGIC_CONTRACT,
@@ -14,7 +14,7 @@ import {
  * `<bb home>/plugins/<plugin id>/bridge-data`. A reload that installs a newer build shows up here at once, before any new process starts.
  */
 export function newestBuild(dataDir: string, pluginId: string): CurrentBuild | undefined {
-  const root = join(dataDir, "..", "..", "..", "plugin-host-artifacts", pluginId);
+  const root = buildsRoot(dataDir, pluginId);
   try {
     const builds = readdirSync(root)
       .map((id) => ({ id, module: join(root, id, "host.mjs") }))
@@ -26,8 +26,10 @@ export function newestBuild(dataDir: string, pluginId: string): CurrentBuild | u
   }
 }
 
-/** How long a newer build may wait for the process to be idle before its threads are told. */
+/** How long a newer build may wait for the process to be idle before its threads are told: the one timer here, because the time itself is the news. */
 const BUSY_NOTICE_MS = 120_000;
+const buildsRoot = (dataDir: string, pluginId: string) =>
+  join(dataDir, "..", "..", "..", "plugin-host-artifacts", pluginId);
 
 export interface ShimOptions {
   /** Overrides how long a newer build waits for idle before the notice. */
@@ -53,13 +55,13 @@ export class BridgeShim {
   private logic!: BridgeLogic;
   /** How the running logic was made: the build to go back to when the next one fails. */
   private factory: LogicFactory;
-  /** Since when a newer build has been waiting for the process to be idle, and whether its thread were told. */
-  private waitingSince?: { build: string; at: number; told: boolean };
+  /** A newer build is installed and the process was not idle: the swap happens when it becomes idle. The timer tells the threads if that takes too long. */
+  private waitingFor?: { build: string; timer: ReturnType<typeof setTimeout> };
   private context?: StartContext;
   private buildId: string;
   private swapping = false;
   private waiting: string[] = [];
-  private timer?: ReturnType<typeof setInterval>;
+  private watcher?: FSWatcher;
   private readonly load: NonNullable<ShimOptions["load"]>;
   private readonly log: (message: string) => void;
 
@@ -70,31 +72,78 @@ export class BridgeShim {
     this.log = options.log ?? (() => {});
   }
 
-  start(context: StartContext, checkMs: number): void {
+  /** Looks for a newer build when one is installed (a change in bb's artifacts directory), once at start, and whenever the process becomes idle while one waits. */
+  start(context: StartContext): void {
     this.context = context;
-    this.logic = this.factory({ write: this.options.write });
+    this.logic = this.factory({ write: this.write });
     this.logic.start(context);
-    this.timer = setInterval(() => void this.handover(), checkMs);
-    this.timer.unref();
+    this.arm();
+    void this.handover();
+  }
+
+  /**
+   * Watches the artifacts directory, and its parent while it does not exist yet, including what is written inside a new build's directory
+   * (a build's `host.mjs` can land after its directory). A watcher that ends is put up again the next time the process is idle or writes.
+   */
+  private arm(): void {
+    const context = this.context;
+    if (this.watcher || this.options.newest || !context) return;
+    const root = buildsRoot(context.dataDir, context.pluginId);
+    const target = existsSync(root) ? root : dirname(root);
+    if (!existsSync(target)) return;
+    const onChange = () => {
+      if (target !== root && existsSync(root)) {
+        this.watcher?.close();
+        this.watcher = undefined;
+        this.arm();
+      }
+      void this.handover();
+    };
+    const lost = () => (this.watcher = undefined);
+    try {
+      this.watcher = watch(target, { persistent: false, recursive: true }, onChange);
+    } catch {
+      try {
+        this.watcher = watch(target, { persistent: false }, onChange);
+      } catch {
+        return;
+      }
+    }
+    this.watcher.on("error", lost);
+    this.watcher.on("close", lost);
+  }
+
+  /** What the logic writes to bb; an idle process is where a waiting swap can happen. */
+  private readonly write = (line: string): void => {
+    this.options.write(line);
+    this.settle();
+  };
+  private settle(): void {
+    this.arm();
+    if (this.waitingFor && !this.swapping && this.logic.idle()) void this.handover();
   }
 
   handleLine(line: string): void {
     if (this.swapping) this.waiting.push(line);
-    else this.logic.handleLine(line);
+    else {
+      this.logic.handleLine(line);
+      this.settle();
+    }
   }
 
   async close(): Promise<void> {
-    clearInterval(this.timer);
+    this.watcher?.close();
+    clearTimeout(this.waitingFor?.timer);
     await this.logic?.close();
   }
 
   /** A newer build waits for the process to be idle; after `busyMs` the threads are told they run an older build. */
   private busy(build: string): "busy" {
-    const now = Date.now();
-    if (this.waitingSince?.build !== build) this.waitingSince = { build, at: now, told: false };
-    if (!this.waitingSince.told && now - this.waitingSince.at >= (this.options.busyMs ?? BUSY_NOTICE_MS)) {
-      this.waitingSince.told = true;
-      this.logic.warnStale?.();
+    if (this.waitingFor?.build !== build) {
+      clearTimeout(this.waitingFor?.timer);
+      const timer = setTimeout(() => this.logic.warnStale?.(), this.options.busyMs ?? BUSY_NOTICE_MS);
+      timer.unref();
+      this.waitingFor = { build, timer };
     }
     return "busy";
   }
@@ -121,14 +170,14 @@ export class BridgeShim {
       const old = this.logic;
       const state = old.state();
       await old.close();
-      const fresh = loaded.createLogic({ write: this.options.write });
+      const fresh = loaded.createLogic({ write: this.write });
       try {
         fresh.start({ ...context, handover: true });
         await fresh.restore(state);
       } catch (error) {
         this.log(`build ${next.id} could not take over: ${String(error)}`);
         await fresh.close().catch(() => {});
-        const back = this.factory({ write: this.options.write });
+        const back = this.factory({ write: this.write });
         back.start({ ...context, handover: true });
         await back.restore(state);
         this.logic = back;
@@ -137,7 +186,8 @@ export class BridgeShim {
       this.logic = fresh;
       this.factory = loaded.createLogic;
       this.buildId = next.id;
-      this.waitingSince = undefined;
+      clearTimeout(this.waitingFor?.timer);
+      this.waitingFor = undefined;
       return "swapped";
     } finally {
       this.swapping = false;

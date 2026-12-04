@@ -13,7 +13,9 @@ import { log, type SessionEvent } from "./daemon-client.js";
 import { quotaPark, quotaState } from "../state.js";
 import type { AttachState, ChildSnapshot, TranscriptMessage } from "../daemon-schemas.js";
 import { classifyCell, type CellDetails } from "../cell.js";
-import { noticeView, type CustomMessage, type NoticeView } from "../notice.js";
+import { messageView } from "../inbox.js";
+import { duration as humanDuration } from "../ui/format.js";
+import { noticeViews, type CustomMessage, type NoticeView } from "../notice.js";
 import { previewIpythonCode } from "../code-preview.js";
 
 interface Part {
@@ -34,6 +36,7 @@ interface AssistantMessage {
   diagnostics?: { type: string; details?: Record<string, unknown> }[];
 }
 interface InboxMessage {
+  id?: string;
   class?: string;
   text?: string;
   meta?: Record<string, unknown>;
@@ -119,20 +122,24 @@ type DelegationStatus = Extract<PrimeEvent, { type: "delegation" }>["status"];
 
 /** The child's transcript is nested under the card, so the summary is one line: progress while running, duration or error at the end. */
 function childSummary(child: ChildSnapshot, status: DelegationStatus): string | undefined {
-  const duration = typeof child.durationMs === "number" ? `${Math.round(child.durationMs / 1000)}s` : undefined;
+  const duration = typeof child.durationMs === "number" ? humanDuration(child.durationMs) : undefined;
   switch (status) {
     case "running":
       return [duration ? `running ${duration}` : "running", child.model, child.progressNote]
         .filter(Boolean)
         .join(" · ");
     case "completed":
-      return duration ? `done in ${duration}` : "done";
+      return duration ? `done \u00b7 ${duration}` : "done";
     case "interrupted":
-      return duration ? `cancelled after ${duration}` : "cancelled";
+      return duration ? `cancelled \u00b7 ${duration}` : "cancelled";
     case "failed":
       return child.error ?? undefined;
   }
 }
+
+/** The worker that applies a harness refinement is plumbing: its outcome shows as one row of its own, and it gets no card or thread. */
+export const isRefineWorker = (name: string | null | undefined): boolean =>
+  (name ?? "").startsWith("subagent-you-are-prime-agent-s-refine-continual-harness");
 
 export function childEvent(child: ChildSnapshot, runHandle?: string): PrimeEvent {
   const status: DelegationStatus =
@@ -165,6 +172,20 @@ export interface Segment {
   compaction?: true;
   events: PrimeEvent[];
 }
+
+/** Whether a `get_state` reply says the session runs nothing and has nothing queued. */
+export const stateIsIdle = (state: unknown, aborted = false): boolean => {
+  const s = (state ?? {}) as { isStreaming?: boolean; sessionActions?: { active?: unknown } };
+  if (s.isStreaming === true) return false;
+  // After an abort the daemon suspends its queue: queued input waits for the user, only a turn already starting counts.
+  return aborted ? !s.sessionActions?.active : nothingFollows(s.sessionActions);
+};
+
+/** `session_action_update.actions` when no run is active or queued: what ends a run held back at `agent_end`. */
+const nothingFollows = (actions: unknown): boolean => {
+  const a = (actions ?? {}) as { active?: unknown; queuedCount?: unknown; steering?: unknown[]; followUps?: unknown[] };
+  return !a.active && !a.queuedCount && !a.steering?.length && !a.followUps?.length;
+};
 
 const logged = new Set<string>();
 const logOnce = (message: string): void => {
@@ -291,8 +312,7 @@ export class DaemonEventAdapter {
     out: PrimeEvent[],
   ): void {
     if (m.role === "custom") {
-      const view = noticeView(m as CustomMessage);
-      if (view) out.push(...this.notice(view, id(), run));
+      for (const view of noticeViews(m as CustomMessage)) out.push(...this.notice(view, id(), run));
       return;
     }
     if (m.role !== "assistant") return;
@@ -404,17 +424,32 @@ export class DaemonEventAdapter {
     this.awaitingEcho = false;
     return run ? [{ type: "run.started", runHandle: run }] : [];
   }
-  /** An `agent_end` held back for a moment: `flushEnd` closes the run unless the next `agent_start` continues it. */
+  /**
+   * An `agent_end` held back until the daemon says what follows. Prime sends a `session_action_update` after an `agent_end` only when its
+   * queue changed, so the bridge also asks the daemon (`get_state`: streaming? queued steers?) and ends the run when nothing follows;
+   * the next `agent_start` continues the run, an update with nothing following ends it, and any other event ends it too.
+   */
   pendingEnd = false;
   private endStatus: RunStatus = "completed";
+  /** The held run was ended by an abort: the daemon suspends its queue then, so queued input does not mean a run follows. */
+  get endedByAbort(): boolean {
+    return this.pendingEnd && this.endStatus === "interrupted";
+  }
   private continuing = false;
+  /** The held run ends: the daemon was asked and nothing is running or queued. */
   flushEnd(): PrimeEvent[] {
     if (!this.pendingEnd) return [];
     return this.finish(this.endStatus);
   }
   apply(frame: SessionEvent): PrimeEvent[] {
     const e = frame.event;
-    if (this.pendingEnd && e.type === "session_action_update") return this.applyFrame(frame);
+    if (this.pendingEnd && e.type === "session_action_update") {
+      if (nothingFollows(e.actions)) {
+        this.pendingEnd = false;
+        return [...this.finish(this.endStatus), ...this.applyFrame(frame)];
+      }
+      return this.applyFrame(frame);
+    }
     if (this.pendingEnd) {
       this.pendingEnd = false;
       if (e.type === "agent_start") this.continuing = true;
@@ -518,8 +553,9 @@ export class DaemonEventAdapter {
       return out;
     }
     if (e.type === "message_start" && (e.message as { role?: string } | undefined)?.role === "custom") {
-      const view = noticeView(e.message as CustomMessage);
-      return view ? this.notice(view, `n${frame.meta.sequence}`, this.run) : out;
+      return noticeViews(e.message as CustomMessage).flatMap((view, i) =>
+        this.notice(view, `n${frame.meta.sequence}.${i}`, this.run),
+      );
     }
     if (e.type === "session_info_changed" && typeof e.name === "string" && e.name && e.name !== this.name) {
       this.name = e.name;
@@ -761,32 +797,11 @@ export class DaemonEventAdapter {
 
   /** The completion messages an `rlm.inbox.read()` cell returned: `cell-done` (meta.cellId, status) and `bash-done` (meta.pid, exitCode). */
   private inboxCompletions(messages: unknown): PrimeEvent[] {
-    const out: PrimeEvent[] = [];
-    for (const m of Array.isArray(messages) ? (messages as InboxMessage[]) : []) {
-      const meta = m.meta ?? {};
-      const taskId =
-        m.class === "cell-done" && typeof meta.cellId === "string"
-          ? `cell:${meta.cellId}`
-          : m.class === "bash-done" && typeof meta.pid === "number"
-            ? `shell:${meta.pid}`
-            : undefined;
-      const command = taskId === undefined ? undefined : this.background.get(taskId);
-      if (taskId === undefined || command === undefined) continue;
-      this.background.delete(taskId);
-      const exitCode = typeof meta.exitCode === "number" ? meta.exitCode : undefined;
-      const status =
-        meta.status === "aborted" ? "interrupted" : meta.status === "ok" || exitCode === 0 ? "completed" : "failed";
-      out.push({
-        type: "background.close",
-        ...(this.run ? { runHandle: this.run } : {}),
-        taskId,
-        command,
-        status: exitCode !== undefined && exitCode !== 0 ? "failed" : status,
-        ...(exitCode === undefined ? {} : { exitCode }),
-        ...(typeof m.text === "string" ? { output: m.text } : {}),
-      });
-    }
-    return out;
+    return (Array.isArray(messages) ? (messages as InboxMessage[]) : []).flatMap((m, i) =>
+      typeof m.class === "string" && typeof m.text === "string"
+        ? this.notice(messageView({ class: m.class, text: m.text }), `inbox:${m.id ?? i}`, this.run)
+        : [],
+    );
   }
 
   /**
@@ -818,19 +833,28 @@ export class DaemonEventAdapter {
   }
 
   /** One displayed custom row, then the end of the background task it reports. A child's exit notice is a top-level row: bb counts rows nested under a card as subagents. */
+  /** Tasks whose end the daemon already reported: a shell listing that still shows one running must not open it again. */
+  private readonly closedTasks = new Set<string>();
   private notice(view: NoticeView, id: string, runHandle: string | undefined): PrimeEvent[] {
-    const out: PrimeEvent[] = [
-      {
-        type: "notice",
-        id,
-        ...(runHandle ? { runHandle } : {}),
-        ...view,
-      },
-    ];
+    // A row that arrives between turns (a refinement outcome) goes in a turn of its own that ends at once: bb takes an item only inside a turn.
+    if (runHandle === undefined && view.glyph !== "TriangleAlert") {
+      const own = `notice:${id}`;
+      return [
+        { type: "run.started", runHandle: own },
+        ...this.notice(view, id, own),
+        { type: "run.completed", runHandle: own, status: "completed" },
+      ];
+    }
+    const out: PrimeEvent[] = [];
+    let shown = true;
     for (const task of this.finishedTasks(view)) {
       const command = this.background.get(task.taskId);
+      // The task's own row says it is done; a quiet notice adds nothing to a success.
+      if (view.quiet && task.status === "completed" && (command !== undefined || this.closedTasks.has(task.taskId)))
+        shown = false;
       if (command === undefined) continue;
       this.background.delete(task.taskId);
+      this.closedTasks.add(task.taskId);
       out.push({
         type: "background.close",
         ...(runHandle ? { runHandle } : {}),
@@ -841,6 +865,7 @@ export class DaemonEventAdapter {
         output: task.output,
       });
     }
+    if (shown) out.unshift({ type: "notice", id, ...(runHandle ? { runHandle } : {}), ...view });
     return out;
   }
 
@@ -856,7 +881,7 @@ export class DaemonEventAdapter {
       if (!/^running/i.test(shell.status)) continue;
       const taskId = `shell:${shell.pid}`;
       running.add(taskId);
-      if (this.background.has(taskId)) continue;
+      if (this.background.has(taskId) || this.closedTasks.has(taskId)) continue;
       this.background.set(taskId, shell.command);
       out.push({
         type: "background.open",
@@ -868,6 +893,7 @@ export class DaemonEventAdapter {
     for (const [taskId, command] of this.background)
       if (taskId.startsWith("shell:") && !running.has(taskId)) {
         this.background.delete(taskId);
+        this.closedTasks.add(taskId);
         out.push({
           type: "background.close",
           ...(this.run ? { runHandle: this.run } : {}),

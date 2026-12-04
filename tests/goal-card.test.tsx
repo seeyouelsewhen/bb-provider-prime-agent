@@ -26,5 +26,9 @@ describe("goal card", () => {
     goal = { ...base, active: false, status: "complete", tokensUsed: 1234, timeUsedSeconds: 65 };
     render(<GoalBanner />);
     expect(screen.getByRole("heading").textContent).toBe("Goal complete · 1,234 tokens · 1m 05s");
+    cleanup();
+    goal = { ...base, active: false, status: "complete", tokensUsed: 0, timeUsedSeconds: 3 };
+    render(<GoalBanner />);
+    expect(screen.getByRole("heading").textContent).toBe("Goal complete · 3s");
   });
 });

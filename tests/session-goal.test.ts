@@ -14,7 +14,7 @@ const daemon = (reply: Record<string, unknown>) =>
   ({
     request: async (c: { type: string }) =>
       c.type === "list"
-        ? { sessions: [{ sessionId: "s", activeSessionId: "a", sessionFile: "/f" }] }
+        ? { sessions: [{ sessionId: "unloaded" }, { sessionId: "s", activeSessionId: "a", sessionFile: "/f" }] }
         : c.type === "get_connection_state"
           ? reply
           : { goal: null },

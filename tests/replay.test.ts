@@ -577,6 +577,11 @@ describe("provoked: manual compaction, skipped then successful (probe-compaction
       kind: "item.close",
       key: { channel: "compaction" },
       item: { type: "compaction" },
+      presentation: {
+        label: { pending: "Compacting context", completed: "Compacted context" },
+        icon: { glyph: "Layers" },
+        title: "\u00b7 14k tokens",
+      },
       status: "completed",
       resultText: expect.stringMatching(/^Compacted from 14168 tokens\n\nNo prior history\./),
       providerTurnId: "compact:457",
@@ -592,7 +597,7 @@ describe("provoked: manual compaction, skipped then successful (probe-compaction
     });
     expect(find(deltas, "item.close").find((d) => d.key.providerItemId === "sub-4f6fbc3f")).toMatchObject({
       status: "interrupted",
-      item: { type: "delegation", summary: "cancelled after 0s" },
+      item: { type: "delegation", summary: "cancelled \u00b7 0s" },
     });
   });
 });
@@ -613,7 +618,7 @@ describe("provoked: cancel_rlm_child on a running subagent (probe-child-cancel.j
       },
       providerTurnId: "run:3:prompt",
     });
-    expect(cards[1]).toMatchObject({ status: "interrupted", item: { summary: "cancelled after 1s" } });
+    expect(cards[1]).toMatchObject({ status: "interrupted", item: { summary: "cancelled \u00b7 1s" } });
     expect(deltas.indexOf(cards[1]!)).toBeGreaterThan(deltas.indexOf(find(deltas, "turn.boundary")[0]!));
     expect("providerTurnId" in cards[1]!).toBe(false);
   });

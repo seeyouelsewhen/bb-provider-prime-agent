@@ -1,16 +1,13 @@
-/** A session title the daemon will not take is retried with growing pauses (30 s, doubling, up to 10 min), not on every event batch. */
+/** A session title the daemon will not take is not offered again until the thread has another title (or the server restarts): the next title is the event that says a retry can succeed. */
 export class RenameBackoff {
-  private tries = new Map<string, { title: string; failures: number; notBefore: number }>();
-  allowed(thread: string, title: string, now = Date.now()): boolean {
-    const t = this.tries.get(thread);
-    return t?.title !== title || now >= t.notBefore;
+  private refused = new Map<string, string>();
+  allowed(thread: string, title: string): boolean {
+    return this.refused.get(thread) !== title;
   }
-  failed(thread: string, title: string, now = Date.now()): void {
-    const t = this.tries.get(thread);
-    const failures = t?.title === title ? t.failures + 1 : 1;
-    this.tries.set(thread, { title, failures, notBefore: now + Math.min(30_000 * 2 ** (failures - 1), 600_000) });
+  failed(thread: string, title: string): void {
+    this.refused.set(thread, title);
   }
   succeeded(thread: string): void {
-    this.tries.delete(thread);
+    this.refused.delete(thread);
   }
 }

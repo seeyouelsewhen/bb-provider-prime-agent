@@ -8,8 +8,11 @@ import {
   parseIpythonBashCell,
   previewBashCommand,
   previewIpythonCode,
+  isPlumbingStatement,
+  maskStringLiterals,
   pythonStatementLines,
 } from "./code-preview.js";
+import { recordKind, recordView, type RecordView } from "./cell-records.js";
 import type { FileDiff } from "./events.js";
 
 export interface CellError {
@@ -63,6 +66,8 @@ export interface CellView {
 
 const label = (pending: string, completed: string) => ({ pending, completed });
 const SEP = " \u00b7 ";
+/** bb keeps the arguments a row opened with, so the messages a cell sent (known only when it settles) travel in the presentation: this prefix marks them. */
+export const SENT_PREFIX = "prime-sent:";
 /** bb's presentation title limit (plugin-sdk `presentationTitle`). */
 const TITLE_MAX = 160;
 /** The output kept on the item: the head and tail around an omission note. */
@@ -70,6 +75,9 @@ const OUTPUT_MAX = 16_000;
 
 /** A cell renders as bash when the source lines its literal `bash()` commands span are at least half the cell's non-blank lines (TUI `BASH_DOMINANCE_DIVISOR`, counted from the code instead of the kernel's receipt). */
 const BASH_DOMINANCE_DIVISOR = 2;
+/** A wait shorter than this is not worth a row. */
+const WAIT_SHOWN_MS = 10_000;
+const MUTED = { dark: "#71717a", light: "#a1a1aa" };
 
 /** `formatDuration`: whole `ms` below a second, tenths above. */
 export function formatDuration(ms: number): string {
@@ -163,7 +171,7 @@ export function dominantBash(code: string): { first: string; count: number } | u
 /** The kind a cell has from its code alone, so item.open and item.close agree on the item shape. */
 export function classifyCell(code: string): CellKind {
   if (dominantBash(code)) return "bash";
-  const statements = pythonStatementLines(code).join("\n");
+  const statements = pythonStatementLines(maskStringLiterals(code)).join("\n");
   if (/(?:^|[^\w.])edit(?:\.run)?\s*\(/m.test(statements)) return "edit";
   if (/(?:^|[^\w.])agent_message(?:\.send)?\s*\(/m.test(statements)) return "agentMessage";
   if (/(?:^|[^\w.])rlm\.spawn\s*\(/m.test(statements)) return "spawn";
@@ -276,7 +284,8 @@ export function renderOutput(input: CellInput): string {
     return input.details && diffs.length === 0 && sent.length === 0 && !readBackgroundShell(d.result)
       ? "no output"
       : "";
-  return bounded(sections.join("\n"));
+  const tidy = tidyOutput(sections.join("\n"));
+  return tidy ? bounded(tidy) : input.details ? "no output" : "";
 }
 
 /** The one-line error of a failed cell: the kernel's error record, else the last line of the traceback in the text. */
@@ -356,17 +365,103 @@ function onlyEdits(code: string): boolean {
   );
 }
 
+/** The messages a cell sent, as the receipts the kernel attached to it say: who got what, and whether it was delivered or waits. */
+function sentMessages(sent: SentAgentMessage[]): { to: string; text: string; role?: string; delivered: boolean }[] {
+  return sent.flatMap((s) => {
+    const r = parseSentAgentMessage(s);
+    return r
+      ? [
+          {
+            to: s.receiverRole === "parent" ? "parent" : r.counterpart,
+            text: r.message,
+            ...(s.receiverRole ? { role: s.receiverRole } : {}),
+            delivered: r.delivered,
+          },
+        ]
+      : [];
+  });
+}
+
+/** Every statement of the cell is an import or an `attach_image(...)` call: the image row that follows shows it, the cell says nothing more. */
+function onlyAttach(code: string): boolean {
+  const statements = pythonStatementLines(maskStringLiterals(code))
+    .map((line) => line.trim())
+    .filter((l) => l && !/^[)\]}]/.test(l));
+  return (
+    statements.some((l) => /attach_image\s*\(/.test(l)) &&
+    statements.every((l) => /^(?:from\s+\S+\s+import\b|import\s|(?:\w+\s*=\s*)?(?:await\s+)?attach_image\s*\()/.test(l))
+  );
+}
+
+/** Every top-level statement of the cell is an import, plumbing, a print or the record call: nothing else happens in it. */
+function onlyRecord(code: string): boolean {
+  const lines = pythonStatementLines(maskStringLiterals(code)).filter((l) => l.trim() && !/^[\s)\]}]/.test(l));
+  return lines.every(
+    (l) =>
+      /^(?:from\s+\S+\s+import\b|import\s|print\s*\()/.test(l.trim()) ||
+      isPlumbingStatement(l) ||
+      recordKind(l) !== undefined,
+  );
+}
+
+/** Every statement of the cell is an import or plumbing (end the turn, read the inbox, sleep, poll a handle): the cell does nothing of its own. */
+export function onlyPlumbing(code: string): boolean {
+  const statements = pythonStatementLines(maskStringLiterals(code))
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return (
+    statements.length > 0 &&
+    statements.every((line) => /^(?:from\s+\S+\s+import\b|import\s)/.test(line) || isPlumbingStatement(line))
+  );
+}
+
+/** Lines the kernel prints for plumbing, which the owner has no use for. */
+const NOISE = [
+  /^\{'endedTurn': True\}$/,
+  /^<coroutine object .*>$/,
+  /^.*RuntimeWarning: coroutine .* was never awaited$/,
+  /^\s*(?:sys:1: )?RuntimeWarning: Enable tracemalloc.*$/,
+];
+const BACKGROUNDED = /The cell outlived this call's[\s\S]*?(?:unsnapshotted state\.|$)/;
+/** The output without plumbing noise; the long "auto-backgrounded" instructions to the model become one line. */
+export function tidyOutput(output: string): string {
+  return output
+    .replace(BACKGROUNDED, "Moved to background \u2014 still running")
+    .split("\n")
+    .filter((line) => !NOISE.some((re) => re.test(line.trim())))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Every statement of the cell is an import, a print or a `refine.run(...)` call: the refinement's outcome shows as its own row, the call that asks for it is plumbing. */
+function onlyRefine(code: string): boolean {
+  const statements = pythonStatementLines(maskStringLiterals(code))
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return (
+    statements.some((line) => /refine\.run\s*\(/.test(line)) &&
+    statements.every((line) =>
+      /^(?:from\s+\S+\s+import\b|import\s|print\s*\(|(?:\w+\s*=\s*)?(?:await\s+)?refine\.run\s*\()/.test(line),
+    )
+  );
+}
+
 function agentMessageTitle(code: string, sent: SentAgentMessage[]): string | undefined {
-  const receipts = sent.map(parseSentAgentMessage).filter((r) => r !== undefined);
-  if (receipts.length) {
-    const names = [...new Set(receipts.map((r) => r.counterpart))].join(", ");
-    const statuses = [...new Set(receipts.map((r) => (r.delivered ? "delivered" : "queued")))].join(", ");
-    return title([names, statuses]);
-  }
+  const receipts = sentMessages(sent);
+  if (receipts.length)
+    return title(["\u00b7", receipts[0]!.text].join(" ") === "" ? [] : [`${SEP.trim()} ${receipts[0]!.text}`]);
   const target =
     /receiver_name\s*=\s*(["'])([^"'\n]+)\1/.exec(code)?.[2] ??
     /receiver_role\s*=\s*(["'])([^"'\n]+)\1/.exec(code)?.[2];
   return target ? title([target]) : undefined;
+}
+
+/** How many `rlm.spawn(...)` calls the cell makes and the literal names it gives them. */
+function spawnedNames(code: string): { calls: number; names: string[] } {
+  const calls = (maskStringLiterals(code).match(/(?:^|[^\w.])rlm\.spawn\s*\(/gm) ?? []).length;
+  const names = [...code.matchAll(/name\s*=\s*(["'])([^"'\n]+)\1/g)].map((m) => m[2]!);
+  return { calls, names };
 }
 
 function spawnTitle(code: string): string | undefined {
@@ -402,8 +497,8 @@ export function cellView(input: CellInput): CellView {
     };
     return { kind, item, presentation, output };
   }
-  const summary = pythonSummary(input, background);
   const failed = cellFailed(input);
+  const summary = pythonSummary(input, background);
   const specific = failed
     ? undefined
     : kind === "agentMessage"
@@ -426,6 +521,7 @@ export function cellView(input: CellInput): CellView {
     bash: ["Running", "Ran"],
   };
   const [pending, completed] = verbs[kind] ?? ["Running", "Ran"];
+  const sent = !failed && kind === "agentMessage" ? sentMessages(d.sentAgentMessages ?? []) : [];
   const error = errorSummary(input);
   const item: DeltaItemShape = {
     type: "tool",
@@ -435,12 +531,72 @@ export function cellView(input: CellInput): CellView {
     ...(error === undefined ? {} : { error }),
     ...(d.durationMs === undefined ? {} : { durationMs: d.durationMs }),
   };
+  const names = [...new Set(sent.map((m) => m.to))].join(", ");
+  // A successful spawn shows as the subagent's own card; a cell that starts several says so once, with the names.
+  const spawned = !failed && kind === "spawn" ? spawnedNames(input.code) : undefined;
+  // A cell that only waits or polls says so in a word, and a short one says nothing at all.
+  const waiting = kind === "python" && !failed && onlyPlumbing(input.code);
+  const waited = waiting && d.durationMs !== undefined ? d.durationMs : undefined;
+  const settled = !failed && input.details !== undefined ? recordKind(input.code) : undefined;
+  const record: RecordView | undefined =
+    settled && onlyRecord(input.code)
+      ? recordView(settled, input.code, [d.result, d.stdout, input.text].filter(Boolean).join("\n"))
+      : undefined;
   const presentation: ThreadEventItemPresentation = {
-    label: failed ? label(pending, "Failed") : label(pending, completed),
-    icon: { glyph },
-    ...((specific ?? summary) ? { title: specific ?? summary } : {}),
-    ...(error === undefined ? {} : { detail: error.slice(0, 280) }),
-    ...(kind === "edit" && onlyEdits(input.code) ? { suppress: true } : {}),
+    label: failed
+      ? label(pending, "Failed")
+      : sent.length
+        ? label(pending, `To ${names}`)
+        : waiting
+          ? label("Waiting", "Waited")
+          : spawned && spawned.calls > 1
+            ? label("Starting subagents", `Started ${spawned.calls} subagents`)
+            : label(pending, completed),
+    ...(sent.some((m) => !m.delivered)
+      ? {
+          badge: {
+            glyph: "Clock",
+            hint: "The recipient is busy; it reads this when it can",
+            label: "waiting",
+            tone: "neutral" as const,
+          },
+        }
+      : {}),
+    icon: { glyph: waiting ? "Clock" : glyph },
+    ...(waiting
+      ? { tint: MUTED }
+      : spawned && spawned.calls > 1
+        ? {
+            title: `\u00b7 ${spawned.names.slice(0, 3).join(", ")}${spawned.names.length > 3 ? ` +${spawned.names.length - 3}` : ""}`,
+          }
+        : (specific ?? summary)
+          ? { title: specific ?? summary }
+          : {}),
+    ...(waited !== undefined && waited < WAIT_SHOWN_MS ? { suppress: true } : {}),
+    ...(spawned && spawned.calls === 1 ? { suppress: true } : {}),
+    ...(!failed && input.details && onlyAttach(input.code) ? { suppress: true } : {}),
+    ...(error === undefined
+      ? sent.length
+        ? { detail: `${SENT_PREFIX}${JSON.stringify(sent)}` }
+        : {}
+      : { detail: error.slice(0, 280) }),
+    ...((kind === "edit" && onlyEdits(input.code)) || (!failed && onlyRefine(input.code)) ? { suppress: true } : {}),
   };
+  if (record) {
+    const shown = record.output ?? output;
+    const { result: _raw, ...rest } = item as typeof item & { result?: string };
+    return {
+      kind,
+      item: shown ? { ...rest, result: shown } : rest,
+      presentation: {
+        ...presentation,
+        label: label(...record.label),
+        icon: { glyph: record.glyph },
+        ...(record.title ? { title: record.title } : {}),
+        ...(record.muted ? { tint: MUTED } : {}),
+      },
+      output: shown,
+    };
+  }
   return { kind, item, presentation, output };
 }

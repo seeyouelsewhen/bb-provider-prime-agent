@@ -69,6 +69,8 @@ interface Fake {
   streaming: boolean;
   /** Command types the daemon never answers (a supervisor that died with its socket still open). */
   mute: Set<string>;
+  /** Prime sends no session_action_update after an agent_end unless its queue changed: the default here follows it with one. */
+  noActionUpdate: boolean;
   /** Command types this daemon does not know: it answers "Unknown daemon command: <type>". */
   missing: Set<string>;
   /** What `list` answers: the live sessions. */
@@ -121,6 +123,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     rejectModel: false,
     streaming: false,
     mute: new Set(),
+    noActionUpdate: false,
     missing: new Set(),
     listed: [],
     children: [],
@@ -132,6 +135,24 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     crons: [],
     push: (frame) => {
       for (const s of sockets) if (s.writable && !s.destroyed) s.write(JSON.stringify(frame) + "\n");
+      // Prime follows every agent_end with a session_action_update saying nothing is queued or active, unless a continuation starts first.
+      const f = frame as {
+        type?: string;
+        activeSessionId?: string;
+        event?: { type?: string };
+        meta?: { sequence?: number; cursor?: unknown };
+      };
+      if (!fake.noActionUpdate && f.type === "session_event" && f.event?.type === "agent_end")
+        setTimeout(() => {
+          for (const s of sockets)
+            if (s.writable && !s.destroyed)
+              s.write(
+                JSON.stringify({
+                  ...f,
+                  event: { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } },
+                }) + "\n",
+              );
+        }, 0);
     },
     close: () => {
       for (const s of sockets) s.destroy();
@@ -232,6 +253,8 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
   server.on("connection", (s) => {
     sockets.push(s);
     s.setEncoding("utf8");
+    // A client that went away mid-test (a replaced bridge) is not an error of the fake.
+    s.on("error", () => {});
     fake.push(hello);
     let buffer = "";
     s.on("data", (chunk: string) => {
@@ -270,6 +293,7 @@ const SLICES = /^provider-prime\/(link|heartbeats|schedules|usage|harness)$/;
 type Outbound = { id?: string | number; method?: string; params?: any; result?: any; error?: any };
 /** The bridge entry driven through handleLine; outbound lines are collected in order. */
 function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false) {
+  const asked: string[] = [];
   const control = { refuse: "", live: true, deleted: false, failFirst: false, collapseWhitespace: false, hold: false };
   /** Turns bb has queued (its concurrency limit) and not yet released to the bridge. */
   const held: (() => void)[] = [];
@@ -295,8 +319,11 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
           control.collapseWhitespace ? text.replace(/\s+/g, " ") : text,
         ),
       );
-    if (control.hold) held.push(release);
-    else setTimeout(release, 0);
+    if (control.hold) {
+      held.push(release);
+      return "Thread message queued (concurrency-limit); it dispatches when that clears";
+    }
+    setTimeout(release, 0);
   };
   const logic = createPrimeLogic(
     daemon,
@@ -318,6 +345,7 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
     },
     tell,
     async () => (control.deleted ? "deleted" : control.live ? "live" : "gone"),
+    async (args) => void asked.push(args.join(" ")),
   );
   logic.start({ pluginId: "provider-prime", dataDir, tempDir: dataDir, ...(handover ? { handover } : {}) });
   let id = 0;
@@ -348,6 +376,7 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
     tells,
     invalid,
     control,
+    asked,
     held,
     until,
     send,
@@ -722,9 +751,9 @@ describe("bridge conformance", () => {
         key: { providerItemId: "call-1" },
         item: { type: "tool", tool: "python_repl", args: { code: "await asyncio.sleep(60)" } },
         presentation: {
-          icon: { glyph: "Code" },
-          label: { pending: "Running", completed: "Ran" },
-          title: "await asyncio.sleep(60) \u00b7 \u2191 1 lines",
+          icon: { glyph: "Clock" },
+          label: { pending: "Waiting", completed: "Waited" },
+          tint: { dark: "#71717a", light: "#a1a1aa" },
         },
         status: "interrupted",
         providerTurnId: "run:creq_aaaaaaaaab",
@@ -1090,6 +1119,7 @@ describe("bridge conformance", () => {
       },
     ]);
     expect(fake.commands.map((c) => c.command)).toEqual([
+      { type: "get_state", activeSessionId: "act-2" },
       { type: "get_session_messages", activeSessionId: "act-2", start: -1, limit: 1, roles: ["assistant"] },
     ]);
     await bridge.request("turn/start", turn("thr_6", "creq_aaaaaaaaac", "y"));
@@ -1195,7 +1225,14 @@ describe("bridge conformance", () => {
   describe("the shim with the real bridge logic", () => {
     const rig = () => {
       const lines: Outbound[] = [];
-      const make: LogicFactory = (host) => createPrimeLogic(new DaemonClient(fake.path), (line) => host.write(line));
+      const make: LogicFactory = (host) =>
+        createPrimeLogic(
+          new DaemonClient(fake.path),
+          (line) => host.write(line),
+          undefined,
+          undefined,
+          async () => undefined,
+        );
       let announced: { id: string; module: string } | undefined;
       const shim = new BridgeShim({
         factory: make,
@@ -1273,26 +1310,6 @@ describe("bridge conformance", () => {
     const before = bridge.outbound.length;
     fake.mute.add("get_session_messages");
     fake.close();
-    await bridge.settled((d) => d.kind === "turn.boundary");
-    const sent = deltas(bridge.outbound.slice(before));
-    expect(sent.find((d) => d.kind === "provider.warning")).toMatchObject({
-      summary: "The Prime daemon stopped answering; the run was interrupted",
-    });
-    expect(sent.at(-1)).toMatchObject({ kind: "turn.boundary", status: "interrupted" });
-  });
-
-  it("a daemon that stops answering while a run is open (socket still open, no close event) interrupts the run with a warning after two missed probes", async () => {
-    await bridge.request("thread/start", start("thr_dead"));
-    vi.useFakeTimers({ toFake: ["setInterval", "setTimeout"] });
-    await bridge.request("turn/start", turn("thr_dead", "creq_aaaaaaaaaj", "work"));
-    fake.push(frame("act-1", 1, { type: "agent_start" }));
-    await bridge.settled((d) => d.kind === "turn.open");
-    // The frame travels over the socket: let it arrive (timers are faked, so not with a timeout) before time moves.
-    for (let n = 0; n < 20; n++) await new Promise((resolve) => setImmediate(resolve));
-    const before = bridge.outbound.length;
-    fake.mute.add("get_state");
-    await vi.advanceTimersByTimeAsync(20_000);
-    vi.useRealTimers();
     await bridge.settled((d) => d.kind === "turn.boundary");
     const sent = deltas(bridge.outbound.slice(before));
     expect(sent.find((d) => d.kind === "provider.warning")).toMatchObject({
@@ -1675,6 +1692,73 @@ describe("bridge conformance", () => {
     expect(existsSync(fake.sessionFile)).toBe(true);
   });
 
+  it("a harness refinement outcome that arrives between turns is a row in a turn of its own, not a warning", async () => {
+    await bridge.request("thread/start", start("thr_refined"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(frame("act-1", 2, { type: "agent_end" }));
+    await bridge.settled((d) => d.kind === "turn.boundary");
+    const before = bridge.outbound.length;
+    fake.push(
+      frame("act-1", 3, {
+        type: "message_start",
+        message: {
+          role: "custom",
+          customType: "refinement_outcome",
+          display: true,
+          content: "Refinement complete: x",
+          details: {
+            summary: "s",
+            edits: [{ action: "delete", kind: "memory", id: "m", applied: true, before: { title: "T" } }],
+          },
+        },
+      }),
+    );
+    await bridge.settled((d) => d.kind === "item.close");
+    const sent = deltas(bridge.outbound.slice(before));
+    expect(sent.map((d) => d.kind)).toEqual(["turn.open", "item.open", "item.close", "turn.boundary"]);
+    expect(bridge.invalid).toEqual([]);
+    expect(bridge.outbound.slice(before).some((m) => JSON.stringify(m).includes('"Memory updated"'))).toBe(true);
+  });
+
+  it("a change of the goal or the cost tells the server once per quiet moment, not once per event", async () => {
+    await bridge.request("thread/start", start("thr_facts"));
+    bridge.asked.length = 0;
+    for (let n = 1; n <= 5; n++)
+      fake.push(frame("act-1", n, { type: "goal_update", goal: { active: true, status: "active", tokensUsed: n } }));
+    await new Promise((resolve) => setTimeout(resolve, 1800));
+    expect(bridge.asked.filter((a) => a === "prime changed thr_facts")).toHaveLength(1);
+  });
+
+  it("a run ends when the daemon, asked at agent_end, says nothing runs or waits, though no session_action_update follows", async () => {
+    fake.noActionUpdate = true;
+    await bridge.request("thread/start", start("thr_noupdate"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(frame("act-1", 2, { type: "agent_end" }));
+    await bridge.settled((d) => d.kind === "turn.boundary");
+    expect(types(fake)).toContain("get_state");
+  });
+
+  it("the worker that applies a harness refinement gets no card and no thread", async () => {
+    const worker = {
+      id: "r1",
+      status: "running",
+      activeSessionId: "act-r",
+      sessionName: "subagent-you-are-prime-agent-s-refine-continual-harness-ec9a7e49",
+      label: "You are Prime Agent's refine worker",
+    };
+    fake.children = [worker, { ...worker, id: "k1", activeSessionId: "act-k", sessionName: "kid", label: "real work" }];
+    fake.roster = [
+      { agentId: "act-r", status: "running", summary: { sessionId: "s-r", rlmChildId: "r1" } },
+      { agentId: "act-k", status: "running", summary: { sessionId: "s-k", rlmChildId: "k1" } },
+    ];
+    await bridge.request("thread/start", start("thr_refine"));
+    await bridge.settled((d) => d.kind === "item.open" && "item" in d && d.item.type === "delegation");
+    const labels = deltas(bridge.outbound)
+      .filter((d) => d.kind === "item.open" && "item" in d && d.item.type === "delegation")
+      .map((d) => (d as { item: { label: string } }).item.label);
+    expect(labels).toEqual(["kid: real work"]);
+  });
+
   it("a subagent whose record says done but whose session is still working stays open in bb until the roster says idle", async () => {
     const child = (status: string) => ({
       id: "w",
@@ -1908,8 +1992,8 @@ describe("bridge conformance", () => {
     );
     await bridge.until(() => bridge.held.length === 1);
     fake.push(frame("act-1", 3, { type: "agent_end" }));
-    // Longer than the window in which the run waits for its prompt to come back: the release still matches by text, not by time.
-    await new Promise((resolve) => setTimeout(resolve, 5600));
+    // bb said it queued the prompt, so the run was shown at once; the late release matches by text, not by time.
+    await new Promise((resolve) => setTimeout(resolve, 50));
     fake.commands.length = 0;
     const before = bridge.outbound.length;
     bridge.held[0]!();
@@ -2075,6 +2159,7 @@ describe("bridge conformance", () => {
       kind: "item.open",
       key: { providerItemId: "sub-1" },
       item: { ...card, summary: "running" },
+      presentation: { label: { pending: "worker", completed: "worker" }, icon: { glyph: "UserRound" } },
       providerTurnId: "run:creq_aaaaaaaaab",
     });
     await commandSeen(fake, "attach");
@@ -2135,6 +2220,7 @@ describe("bridge conformance", () => {
       kind: "item.close",
       key: { providerItemId: "sub-1" },
       item: { ...card, summary: "cancelled" },
+      presentation: { label: { pending: "worker", completed: "worker" }, icon: { glyph: "UserRound" } },
       status: "interrupted",
     });
     await commandSeen(fake, "detach");

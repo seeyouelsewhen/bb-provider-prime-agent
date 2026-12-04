@@ -6,6 +6,10 @@ import type { Snapshot, SessionStats } from "./panel-contract.js";
 export interface PrimeThreadReads {
   sessionStats(threadId: string): Promise<SessionStats>;
   snapshot(threadId: string): Promise<Snapshot>;
+  /** A thread's panel facts changed (the bridge saw it in the daemon's events): the reads that show them refresh. */
+  changed(threadId: string): Promise<void>;
+  /** Binds a child thread to the provider process that drives it (a hidden message the thread answers by itself). */
+  rebind(threadId: string): Promise<void>;
 }
 
 const money = (usd: number) => `$${usd.toFixed(usd < 1 ? 3 : 2)}`;
@@ -66,6 +70,22 @@ export function primeCli(reads: PrimeThreadReads) {
         run: async ({ positionals, options }) => {
           const tree = (await live(positionals.thread)).usage;
           return emit(options.json, tree, formatTree(tree));
+        },
+      }),
+      changed: cliCommand({
+        summary: "Say that a thread's panel facts changed (used by the bridge itself)",
+        positionals: thread,
+        run: async ({ positionals }) => {
+          await reads.changed(positionals.thread);
+          return { exitCode: 0, stdout: "refreshed\n" };
+        },
+      }),
+      rebind: cliCommand({
+        summary: "Bind a subagent's thread to the running Prime bridge (used by the bridge itself)",
+        positionals: thread,
+        run: async ({ positionals }) => {
+          await reads.rebind(positionals.thread);
+          return { exitCode: 0, stdout: "bound\n" };
         },
       }),
       heartbeats: cliCommand({
