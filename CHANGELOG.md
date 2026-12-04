@@ -2,6 +2,14 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.0] - 2026-12-04
+
+- Busy threads flicker less: cost, heartbeats, Prime's harness and the goal no longer reach the Info tab through the
+  thread's timeline, so bb stops reloading "Loading latest messages" on every update.
+- A prompt you type in Prime's terminal is never sent twice, even when bb holds it back under its concurrency limit.
+- The goal card reads the goal straight from Prime and refreshes right after Pause, Resume or Clear.
+- Docs: ARCHITECTURE describes how the Info tab reads its data.
+
 ## [0.1.3] - 2026-12-04
 
 - Docs: an Advanced section in the README: pinning or rolling back a release, turning the plugin off, safe mode, Prime

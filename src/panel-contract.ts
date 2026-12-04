@@ -1,7 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { AGENT_STATES } from "./agent-state.js";
-import { primeExtensionKinds } from "./state.js";
+import { goalSchema, harnessSummarySchema, heartbeatsSchema, schedulesSchema, usageSchema } from "./state.js";
 const lineageRowSchema = z.object({
   /** The durable session id: stable while a worker loads and unloads. */
   sessionId: z.string(),
@@ -77,10 +77,10 @@ const sessionActionResultSchema = z.object({ ok: z.boolean(), message: z.string(
 export type SessionActionResult = z.infer<typeof sessionActionResultSchema>;
 /** What the Info tab shows, read from the daemon at once: used while no bridge is attached to push it, and by `bb prime`. */
 const snapshotSchema = z.object({
-  heartbeats: primeExtensionKinds.heartbeats.state,
-  schedules: primeExtensionKinds.schedules.state,
-  usage: primeExtensionKinds.usage.state,
-  harness: primeExtensionKinds.harness.state,
+  heartbeats: heartbeatsSchema,
+  schedules: schedulesSchema,
+  usage: usageSchema,
+  harness: harnessSummarySchema.nullable(),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 const sessionStatsSchema = z.object({
@@ -119,6 +119,8 @@ const none = z.looseObject({});
 /** The calls about one session: one definition, answered by the host per session id and by the server per thread id. */
 const sessionCalls = {
   snapshot: { input: none, output: snapshotSchema },
+  /** The session's goal (daemon `get_state`), null when none is set: the composer's goal card. */
+  goal: { input: none, output: goalSchema.nullable() },
   sessionStats: { input: none, output: sessionStatsSchema },
   systemPrompt: { input: none, output: z.object({ systemPrompt: z.string() }) },
   mcpConnections: { input: none, output: mcpConnectionsSchema },
@@ -155,6 +157,9 @@ export const primePanelContract = defineRpcContract({
   unloadWorker: { input: z.object({ sessionId: z.string() }), output: z.null() },
   ...scoped("sessionId"),
 });
+/** The tag of a thread's panel facts (snapshot, goal). */
+export const factsTag = (threadId: string): string => `facts:${threadId}`;
+
 /** Server entry (app-facing): resolves a bb thread to its Prime session and host. */
 export const primeAppContract = defineRpcContract({
   roster: { input: z.null(), output: appRosterSchema, tags: () => ["roster"] },
@@ -191,4 +196,7 @@ export const primeAppContract = defineRpcContract({
   },
   setDaemonSwitch: { input: z.intersection(z.object({ hostId: z.string() }), switchChangeSchema), output: z.null() },
   ...scoped("threadId"),
+  /** The panel facts are read, not pushed: the server notices a change while a window watches them and refreshes the read by this tag. */
+  snapshot: { ...scoped("threadId").snapshot, tags: ({ threadId }) => [factsTag(threadId)] },
+  goal: { ...scoped("threadId").goal, tags: ({ threadId }) => [factsTag(threadId)] },
 });

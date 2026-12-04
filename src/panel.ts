@@ -12,7 +12,7 @@ import type {
   SessionStats,
   SwitchChange,
 } from "./panel-contract.js";
-import type { UsageRow } from "./state.js";
+import { activeGoal, type Goal, type UsageRow } from "./state.js";
 
 export async function activeSessionId(daemon: DaemonClient, sessionId: string): Promise<string> {
   const { sessions } = sessionList.parse(await daemon.request({ type: "list", all: true }));
@@ -212,4 +212,16 @@ export async function cancelSubagent(daemon: DaemonClient, agents: AgentRoster, 
   })) as { cancelled?: boolean; reason?: string; error?: string } | null;
   if (data?.cancelled === false) throw new Error(data.reason ?? data.error ?? "The subagent could not be cancelled.");
   return null;
+}
+
+/** The goal of a session, from the daemon's own state; null when the session is not loaded or has none (an idle goal is no goal). */
+export async function sessionGoal(daemon: DaemonClient, sessionId: string): Promise<Goal | null> {
+  const { sessions } = sessionList.parse(await daemon.request({ type: "list" }));
+  const row = sessions.find((s) => s.sessionId === sessionId);
+  if (!row) return null;
+  const state = z
+    .object({ goal: z.unknown().optional() })
+    .loose()
+    .parse(await daemon.request({ type: "get_connection_state", activeSessionId: row.activeSessionId }));
+  return activeGoal(state.goal);
 }

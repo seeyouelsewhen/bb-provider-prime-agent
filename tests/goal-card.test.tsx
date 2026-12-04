@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 let goal: unknown = null;
 vi.mock("@get-bb/plugin-sdk/app", () => ({
   experimental_useThread: () => ({ thread: { providerId: "prime" } }),
-  experimental_useThreadExtensionState: () => goal,
+  experimental_useRpcQuery: () => ({ data: goal, error: null, isFetching: false, refetch: () => {} }),
   useComposer: () => ({ scope: { kind: "thread", threadId: "t" } }),
   useRpc: () => ({ call: async () => null }),
   experimental_Icon: () => null,

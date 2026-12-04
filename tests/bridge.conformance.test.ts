@@ -266,7 +266,9 @@ const SLICES = /^provider-prime\/(link|heartbeats|schedules|usage|harness)$/;
 type Outbound = { id?: string | number; method?: string; params?: any; result?: any; error?: any };
 /** The bridge entry driven through handleLine; outbound lines are collected in order. */
 function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false) {
-  const control = { refuse: "", live: true, failFirst: false, collapseWhitespace: false };
+  const control = { refuse: "", live: true, failFirst: false, collapseWhitespace: false, hold: false };
+  /** Turns bb has queued (its concurrency limit) and not yet released to the bridge. */
+  const held: (() => void)[] = [];
   const outbound: Outbound[] = [];
   const waiters = new Set<() => void>();
   /** The state slices the bridge pushes about the daemon side of the session; they are tested apart from the transcript. */
@@ -280,18 +282,17 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
     tells.push([threadId, text, mode]);
     if (control.refuse) throw new Error(control.refuse);
     if (control.failFirst && tells.length === 1) throw new Error("bb refused the message");
-    setTimeout(
-      () =>
-        send(
-          "turn/start",
-          turn(
-            threadId,
-            `creq_${"abcdefghijkmnpqrstuvwxyz"[tells.length % 24]}${"abcdefghijkmnpqrstuvwxyz"[Math.floor(tells.length / 24)]}aaaaaaaa`,
-            control.collapseWhitespace ? text.replace(/\s+/g, " ") : text,
-          ),
+    const release = () =>
+      send(
+        "turn/start",
+        turn(
+          threadId,
+          `creq_${"abcdefghijkmnpqrstuvwxyz"[tells.length % 24]}${"abcdefghijkmnpqrstuvwxyz"[Math.floor(tells.length / 24)]}aaaaaaaa`,
+          control.collapseWhitespace ? text.replace(/\s+/g, " ") : text,
         ),
-      0,
-    );
+      );
+    if (control.hold) held.push(release);
+    else setTimeout(release, 0);
   };
   const logic = createPrimeLogic(
     daemon,
@@ -343,6 +344,7 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
     tells,
     invalid,
     control,
+    held,
     until,
     send,
     response,
@@ -1810,6 +1812,36 @@ describe("bridge conformance", () => {
     expect(types(fake)).toContain("prompt");
   });
 
+  it("a mirrored prompt bb queued (its concurrency limit) and released long after the run ended is answered with an empty finished turn and never reaches the daemon", async () => {
+    await bridge.request("thread/start", start("thr_late"));
+    bridge.control.hold = true;
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.push(
+      frame("act-1", 2, {
+        type: "message_start",
+        message: { role: "user", content: [{ type: "text", text: "so what are the subagents doing now?" }] },
+      }),
+    );
+    await bridge.until(() => bridge.held.length === 1);
+    fake.push(frame("act-1", 3, { type: "agent_end" }));
+    // Longer than the window in which the run waits for its prompt to come back: the release still matches by text, not by time.
+    await new Promise((resolve) => setTimeout(resolve, 5600));
+    fake.commands.length = 0;
+    const before = bridge.outbound.length;
+    bridge.held[0]!();
+    await bridge.until(() =>
+      bridge.outbound
+        .slice(before)
+        .some((m) => m.method === "thread/delta" && JSON.stringify(m).includes("input.accepted")),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(types(fake)).not.toContain("prompt");
+    expect(types(fake)).not.toContain("steer");
+    const kindsAfter = kinds(deltas(bridge.outbound.slice(before), "thr_late"));
+    expect(kindsAfter).toEqual(expect.arrayContaining(["turn.open", "input.accepted", "turn.boundary"]));
+    expect(bridge.invalid).toEqual([]);
+  }, 15_000);
+
   it("archiving a thread of a session with no claim, or with a claim from before the adopted flag, never kills the session", async () => {
     fake.listed = [{ sessionId: SESSION, activeSessionId: "act-1", attachedClients: 0, activity: "idle" }];
     await bridge.request("thread/archive", { threadId: "thr_unclaimed", providerThreadId: SESSION });
@@ -1893,60 +1925,26 @@ describe("bridge conformance", () => {
     });
   });
 
-  it("pushes the heartbeats and the attached state as extension state, opens a stoppable background task for the shell, and re-pushes on heartbeats_changed", async () => {
+  it("opens a stoppable background task for a running shell and pushes no panel state as extension state", async () => {
     fake.shells = [{ id: "a1", pid: 321, command: "sleep 99", startedAt: "2026-12-03T10:00:00Z", status: "running" }];
-    fake.heartbeats = [
-      {
-        job: {
-          id: "hb1",
-          status: "active",
-          label: "pulse",
-          prompt: "check",
-          schedule: { expression: "every 5 minutes" },
-          runCount: 2,
-        },
-      },
-    ];
     await bridge.request("thread/start", start("thr_feed"));
-    const states = (kind: string) =>
-      bridge.slices.filter((d) => d.kind === "extension.state" && d.extensionKind === `provider-prime/${kind}`);
-    await bridge.until(() => states("heartbeats").length > 0);
-    expect(states("link").at(-1)).toMatchObject({ payload: { attached: true } });
-    expect(states("heartbeats").at(-1)).toMatchObject({
-      payload: {
-        heartbeats: [{ id: "hb1", status: "active", label: "pulse", schedule: "every 5 minutes", runCount: 2 }],
-      },
-    });
     await bridge.settled((d) => d.kind === "item.open");
     expect(deltas(bridge.outbound).find((d) => d.kind === "item.open")).toMatchObject({
       item: { type: "backgroundTask", familyId: "shell:321", stoppable: true },
     });
-    fake.heartbeats = [];
     fake.push({ type: "heartbeats_changed" });
-    await bridge.until(() => states("heartbeats").length === 2);
-    expect(states("heartbeats").at(-1)).toMatchObject({ payload: { heartbeats: [] } });
-  });
-
-  it("pushes the session's scheduled jobs, not its heartbeats, and again when its heartbeats change", async () => {
-    const job = (id: string, source: string | null) => ({
-      id,
-      status: "active",
-      source,
-      label: id,
-      prompt: "p",
-      schedule: { expression: "0 9 * * *" },
-      runCount: 0,
-    });
-    fake.crons = [job("hb", "rlm_heartbeat"), job("daily", "cron")];
-    await bridge.request("thread/start", start("thr_cron"));
-    const states = () =>
-      bridge.slices.filter((d) => d.kind === "extension.state" && d.extensionKind === "provider-prime/schedules");
-    await bridge.until(() => states().length > 0);
-    expect(states().at(-1)).toMatchObject({ payload: { schedules: [{ id: "daily", schedule: "0 9 * * *" }] } });
-    fake.crons = [];
-    fake.push({ type: "heartbeats_changed" });
-    await bridge.until(() => states().length === 2);
-    expect(states().at(-1)).toMatchObject({ payload: { schedules: [] } });
+    fake.push(
+      frame("act-1", 1, {
+        type: "goal_update",
+        goal: { active: true, status: "active", tokensUsed: 1, timeUsedSeconds: 1, continuationsUsed: 0 },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      deltas(bridge.outbound)
+        .filter((d) => d.kind === "extension.state")
+        .map((d) => d.extensionKind),
+    ).toEqual(["bb/provider-commands"]);
   });
 
   it("daemon_closing becomes a provider warning on every attached thread", async () => {

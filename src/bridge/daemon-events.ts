@@ -10,7 +10,7 @@ import type {
   AutoCompact,
 } from "../events.js";
 import type { SessionEvent } from "./daemon-client.js";
-import { goalState, quotaPark, quotaState } from "../state.js";
+import { quotaPark, quotaState } from "../state.js";
 import type { AttachState, ChildSnapshot, TranscriptMessage } from "../daemon-schemas.js";
 import { classifyCell, type CellDetails } from "../cell.js";
 import { noticeView, type CustomMessage, type NoticeView } from "../notice.js";
@@ -330,7 +330,6 @@ export class DaemonEventAdapter {
         size: state.contextUsage.contextWindow,
         ...this.autoCompact(state.contextUsage.contextWindow),
       });
-    if (state.goal !== undefined) out.push({ type: "delta", delta: goalState(state.goal) });
     if (state.isQuotaParked === true) {
       this.parked = true;
       out.push(
@@ -473,7 +472,6 @@ export class DaemonEventAdapter {
     this.sessionId = frame.activeSessionId;
     const e = frame.event;
     const out: PrimeEvent[] = [];
-    if (e.type === "goal_update") return [{ type: "delta", delta: goalState(e.goal) }];
     if (e.type === "auto_retry_end") {
       const park = quotaPark(e.finalError);
       if (park) {

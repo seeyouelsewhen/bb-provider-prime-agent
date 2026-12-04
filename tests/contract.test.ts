@@ -3,6 +3,7 @@ import { primeAppContract, primePanelContract, SESSION_CALLS } from "../src/pane
 
 const samples: Record<string, object> = {
   snapshot: {},
+  goal: {},
   sessionStats: {},
   systemPrompt: {},
   mcpConnections: {},

@@ -37,6 +37,7 @@ export default experimental_defineHostEntry({
       return { sessions: await catalog.rows() };
     },
     snapshot: async ({ sessionId }) => snapshot(await daemon(), sessionId),
+    goal: async ({ sessionId }) => panel.sessionGoal(await daemon(), sessionId),
     sessionAction: async (action) => panel.sessionAction(await daemon(), action),
     cancelSubagent: async ({ sessionId }) => panel.cancelSubagent(await daemon(), agents, sessionId),
     daemonSwitches: () => readPrimeSettings(),

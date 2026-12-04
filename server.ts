@@ -3,7 +3,13 @@ import { RenameBackoff } from "./src/rename-backoff.js";
 import { serialPerKey } from "./src/serial.js";
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import { forkWorkerToUnload, isHiddenFork } from "./src/hidden-fork.js";
-import { primeAppContract, primePanelContract, SESSION_CALLS, type SessionCall } from "./src/panel-contract.js";
+import {
+  factsTag,
+  primeAppContract,
+  primePanelContract,
+  SESSION_CALLS,
+  type SessionCall,
+} from "./src/panel-contract.js";
 import {
   childThreadMetadata,
   ownsSessionName,
@@ -242,6 +248,29 @@ export default function plugin(bb: BbPluginApi): void {
       if (metadata && resumeSessionPath(metadata)) return;
       await host.call("unloadWorker", { sessionId: target.sessionId }, call(target.hostId)).catch(() => null);
     });
+  // The panel facts of a thread are read, not pushed (a pushed fact is a thread event and makes the app reload the message window):
+  // while a window watches a thread's facts, the server looks for a change and refreshes that read.
+  const watchFacts = (method: "snapshot" | "goal", everyMs: number) =>
+    bb.rpc.experimental_whileWatched(method, async (read, signal) => {
+      const threadId = "input" in read ? (read.input as { threadId?: string } | null)?.threadId : undefined;
+      if (!threadId) return;
+      let last: string | undefined;
+      while (!signal.aborted) {
+        const now = await Promise.resolve(forwarders[method]({ threadId } as never)).then(
+          (value) => JSON.stringify(value),
+          () => undefined,
+        );
+        if (now !== undefined && last !== undefined && now !== last)
+          bb.rpc.experimental_invalidate([factsTag(threadId)]);
+        if (now !== undefined) last = now;
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, everyMs);
+          signal.addEventListener("abort", () => (clearTimeout(timer), resolve(undefined)), { once: true });
+        });
+      }
+    });
+  watchFacts("snapshot", 5000);
+  watchFacts("goal", 3000);
   bb.rpc.experimental_whileWatched("roster", (_read, signal) =>
     watchRoster(readRoster, () => bb.rpc.experimental_invalidate(["roster"]), signal, 2000, shownRoster),
   );

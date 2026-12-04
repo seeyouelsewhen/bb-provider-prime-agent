@@ -56,23 +56,16 @@ export const usageRowSchema = z.object({
 export const usageSchema = z.object({ rows: z.array(usageRowSchema) });
 export type UsageRow = z.infer<typeof usageRowSchema>;
 
+/** The daemon's goal as the composer card shows it; an idle goal is no goal. */
+export function activeGoal(goal: unknown): Goal | null {
+  const parsed = goalSchema.safeParse(goal);
+  return parsed.success && parsed.data.status !== "idle" ? parsed.data : null;
+}
 export type Goal = z.infer<typeof goalSchema>;
 export type Quota = z.infer<typeof quotaSchema>;
 
-/** One slice of the thread's state; bb keeps the latest per kind and shows it to every window. */
-export function stateDelta<K extends keyof typeof primeExtensionKinds>(
-  kind: K,
-  payload: z.infer<(typeof primeExtensionKinds)[K]["state"]>,
-): ThreadDelta {
-  return rawStateDelta(kind, payload as JsonValue);
-}
 function rawStateDelta(kind: keyof typeof primeExtensionKinds, payload: JsonValue): ThreadDelta {
   return { kind: "extension.state", extensionKind: `${PLUGIN_ID}/${kind}`, payload };
-}
-/** goal_update / attach snapshot goal. An idle goal is no goal. */
-export function goalState(goal: unknown): ThreadDelta {
-  const parsed = goalSchema.safeParse(goal);
-  return rawStateDelta("goal", parsed.success && parsed.data.status !== "idle" ? parsed.data : null);
 }
 const PARKED = /Session parked until (\S+) and will resume automatically/;
 /** The daemon's quota park is only visible in auto_retry_end.finalError. */
@@ -172,14 +165,11 @@ export function ownsSessionName(metadata: unknown): boolean {
   return resumeSessionPath(metadata) === null && childThreadMetadata(metadata) === null;
 }
 
-/** Whether a bridge is attached to the session and keeps the other slices current; without one (bb lets idle sessions go) the panels read a snapshot. */
-const linkSchema = z.object({ attached: z.boolean(), build: z.string().optional() });
+/**
+ * The one slice of a thread's state the bridge pushes: the quota park, which only an event tells and the composer banner shows.
+ * Every other panel fact (cost rows, heartbeats, schedules, harness, goal) is read through plugin RPC, because bb stores each delta as a
+ * thread event and the app reloads the message window to catch up with it.
+ */
 export const primeExtensionKinds = {
-  link: { state: linkSchema },
-  heartbeats: { state: heartbeatsSchema },
-  schedules: { state: schedulesSchema },
-  goal: { state: goalSchema.nullable() },
   quota: { state: quotaSchema },
-  usage: { state: usageSchema },
-  harness: { state: harnessSummarySchema.nullable() },
 } as const;

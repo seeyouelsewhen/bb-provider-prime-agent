@@ -87,6 +87,15 @@ const usageRow = (over: object) => ({
   ...over,
 });
 
+const facts = (over: object) =>
+  reads.set("snapshot", {
+    heartbeats: { heartbeats: [] },
+    schedules: { schedules: [] },
+    usage: { rows: [] },
+    harness: null,
+    ...over,
+  });
+
 beforeEach(() => {
   states.clear();
   reads.clear();
@@ -100,16 +109,16 @@ afterEach(cleanup);
 
 describe("schedules in the Info tab", () => {
   it("lists the session's scheduled jobs, read only, and is hidden without any or for another provider", () => {
-    states.set("schedules", { schedules: [{ ...heartbeat, id: "s1", label: "daily report", schedule: "0 9 * * *" }] });
+    facts({ schedules: { schedules: [{ ...heartbeat, id: "s1", label: "daily report", schedule: "0 9 * * *" }] } });
     const { container } = render(<SchedulesInfo {...props} />);
     expect(container.textContent).toContain("Schedules");
     expect(container.textContent).toContain("daily report");
     expect(screen.queryByRole("switch")).toBeNull();
     cleanup();
-    states.set("schedules", { schedules: [] });
+    facts({});
     expect(render(<SchedulesInfo {...props} />).container.textContent).toBe("");
     cleanup();
-    states.set("schedules", { schedules: [heartbeat] });
+    facts({ schedules: { schedules: [heartbeat] } });
     provider = "codex";
     expect(render(<SchedulesInfo {...props} />).container.textContent).toBe("");
   });
@@ -117,39 +126,30 @@ describe("schedules in the Info tab", () => {
 
 describe("heartbeats in the Info tab", () => {
   it("pause a running heartbeat with its switch", async () => {
-    states.set("heartbeats", { heartbeats: [heartbeat] });
+    facts({ heartbeats: { heartbeats: [heartbeat] } });
     render(<HeartbeatsInfo {...props} />);
     await act(async () => fireEvent.click(screen.getByRole("switch")));
     expect(call).toHaveBeenCalledWith("heartbeatManage", { threadId: "t", jobId: "h1", action: "pause" });
-    expect(refetch).not.toHaveBeenCalled();
+    expect(refetch).toHaveBeenCalledTimes(1);
   });
   it("show nothing for another provider's thread or without heartbeats", () => {
-    states.set("heartbeats", { heartbeats: [heartbeat] });
+    facts({ heartbeats: { heartbeats: [heartbeat] } });
     provider = "codex";
     const { container } = render(<HeartbeatsInfo {...props} />);
     expect(container.textContent).toBe("");
     cleanup();
     provider = "prime";
-    states.set("heartbeats", { heartbeats: [] });
+    facts({});
     expect(render(<HeartbeatsInfo {...props} />).container.textContent).toBe("");
   });
-  it("read the daemon while no bridge is attached, and read again after an action there", async () => {
-    states.set("link", { attached: false });
-    states.set("heartbeats", { heartbeats: [] });
-    reads.set("snapshot", {
-      heartbeats: { heartbeats: [{ ...heartbeat, status: "paused" }] },
-      usage: { rows: [] },
-      harness: null,
-    });
+  it("read the facts through RPC and again after an action", async () => {
+    facts({ heartbeats: { heartbeats: [{ ...heartbeat, status: "paused" }] } });
     render(<HeartbeatsInfo {...props} />);
     expect(screen.getByText(/paused/)).toBeTruthy();
     await act(async () => fireEvent.click(screen.getByRole("switch")));
     expect(call).toHaveBeenCalledWith("heartbeatManage", { threadId: "t", jobId: "h1", action: "resume" });
     expect(refetch).toHaveBeenCalledTimes(1);
-  });
-  it("do not read the snapshot for a thread whose bridge has not said anything yet", () => {
-    render(<HeartbeatsInfo {...props} />);
-    expect(readCalls.filter((c) => c.method === "snapshot").every((c) => c.enabled === false)).toBe(true);
+    expect(readCalls.every((c) => c.method === "snapshot")).toBe(true);
   });
 });
 
@@ -157,19 +157,21 @@ describe("session rows in the Info tab", () => {
   it("show the cost with subagents, the MCP connections and the harness, each only when there is something", () => {
     reads.set("sessionStats", { sessionId: "01a23b6e-ece6", sessionFile: "/s.jsonl" });
     reads.set("mcpConnections", { connected: [{ server: "a", label: "A", transport: "http" }] });
-    states.set("usage", { rows: [usageRow({ totalCost: 0.547 }), usageRow({ id: "c", depth: 1 })] });
-    states.set("harness", { titles: { memory: ["a", "b"] }, refinements: 1, recent: [] });
+    facts({
+      usage: { rows: [usageRow({ totalCost: 0.547 }), usageRow({ id: "c", depth: 1 })] },
+      harness: { titles: { memory: ["a", "b"] }, refinements: 1, recent: [] },
+    });
     render(<SessionRows {...props} />);
     expect(screen.getByText(/\$0\.55 incl\. subagents/)).toBeTruthy();
     expect(screen.getByText("1 connected")).toBeTruthy();
     fireEvent.click(screen.getByText(/2 entries · 1 refinement/));
     expect(openTab).toHaveBeenCalled();
     cleanup();
-    states.set("usage", { rows: [usageRow({ totalCost: 0.5 })] });
+    facts({ usage: { rows: [usageRow({ totalCost: 0.5 })] } });
     render(<SessionRows {...props} />);
     expect(screen.getByText("$0.50")).toBeTruthy();
     cleanup();
-    states.clear();
+    facts({});
     reads.delete("mcpConnections");
     render(<SessionRows {...props} />);
     expect(screen.queryByText(/subagents/)).toBeNull();
@@ -187,10 +189,8 @@ describe("system prompt tab", () => {
 
 describe("harness tab", () => {
   it("rolls a refinement back after the user confirms", async () => {
-    states.set("harness", {
-      titles: { memory: ["a"] },
-      refinements: 1,
-      recent: [{ id: "refine_1", trigger: "t", changes: 2 }],
+    facts({
+      harness: { titles: { memory: ["a"] }, refinements: 1, recent: [{ id: "refine_1", trigger: "t", changes: 2 }] },
     });
     render(<HarnessTab threadId="t" />);
     fireEvent.click(screen.getByText("Roll back…"));

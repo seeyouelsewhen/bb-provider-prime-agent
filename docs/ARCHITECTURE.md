@@ -32,10 +32,12 @@ bb app  <->  bb server (server.ts)  <->  bb host daemon (src/host.ts)
 `PrimeEventTranslator` (`src/delta-translation.ts`) turns those into bb thread deltas. One adapter and one translator per
 attached session, and every delta of a session leaves through one serialized queue.
 
-**Session state shown outside the transcript.** `src/bridge/projection.ts` keeps small "slices" of daemon state (link,
-usage, heartbeats, harness, goal, quota) and pushes them to bb as extension state, rate-limited by `SliceCoalescer`
-(`src/bridge/coalesce.ts`). The Info tab renders them. When no bridge is attached, the host reads one snapshot instead
-(`src/snapshot.ts`).
+**Session details outside the transcript.** The Info tab, the harness tab and the goal card read cost, heartbeats,
+schedules, harness and goal through plugin RPC (`snapshot` and `goal`; `src/ui/pushed.tsx`, `src/snapshot.ts`). While a
+window shows them, `server.ts` (`whileWatched`) polls the daemon and invalidates that window's reads only when something
+changed. They are not pushed as extension state on purpose: bb stores every such update as a thread event and reloads
+the message window for it, which made busy threads flicker. Only the quota notice is still pushed
+(`src/bridge/coalesce.ts`). `src/bridge/projection.ts` tracks a session's subagents and kernel shells.
 
 **Where to find a feature:**
 

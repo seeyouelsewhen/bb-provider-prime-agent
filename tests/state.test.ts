@@ -3,7 +3,7 @@ import { DaemonEventAdapter } from "../src/bridge/daemon-events.js";
 import type { SessionEvent } from "../src/bridge/daemon-client.js";
 import { PrimeEventTranslator } from "../src/delta-translation.js";
 import {
-  goalState,
+  activeGoal,
   heartbeatName,
   harnessSummary,
   quotaPark,
@@ -30,25 +30,21 @@ const goal = {
 };
 
 describe("extension.state payloads", () => {
-  it("drops unknown goal keys, nulls optionals and reports an idle goal as null", () => {
-    expect(goalState(goal)).toEqual({
-      kind: "extension.state",
-      extensionKind: "provider-prime/goal",
-      payload: {
-        active: true,
-        status: "active",
-        objective: "test goal",
-        tokenBudget: null,
-        tokensUsed: 12,
-        timeUsedSeconds: 3,
-        continuationsUsed: 0,
-        lastReason: null,
-        lastError: null,
-      },
+  it("reads a goal without unknown keys, nulls optionals and reports an idle goal as null", () => {
+    expect(activeGoal({ ...goal, goalId: "g1", updatedAt: 1 })).toEqual({
+      active: true,
+      status: "active",
+      objective: "test goal",
+      tokenBudget: null,
+      tokensUsed: 12,
+      timeUsedSeconds: 3,
+      continuationsUsed: 0,
+      lastReason: null,
+      lastError: null,
     });
     expect(
-      goalState({ active: false, status: "idle", tokensUsed: 0, timeUsedSeconds: 0, continuationsUsed: 0 }),
-    ).toMatchObject({ payload: null });
+      activeGoal({ active: false, status: "idle", tokensUsed: 0, timeUsedSeconds: 0, continuationsUsed: 0 }),
+    ).toBeNull();
   });
   it("recognises the quota park message and maps it to blocked rate limits", () => {
     const park = quotaPark(
@@ -70,13 +66,11 @@ describe("extension.state payloads", () => {
 });
 
 describe("adapter session-state cases", () => {
-  it("emits goal deltas outside a run and parks/unparks on auto_retry_end/agent_start", () => {
+  it("pushes no goal, and parks/unparks on auto_retry_end/agent_start", () => {
     const adapter = new DaemonEventAdapter(),
       translator = new PrimeEventTranslator();
     const run = (f: SessionEvent) => adapter.apply(f).flatMap((e) => translator.translate(e));
-    expect(run(frame({ type: "goal_update", goal }))).toMatchObject([
-      { kind: "extension.state", extensionKind: "provider-prime/goal" },
-    ]);
+    expect(run(frame({ type: "goal_update", goal }))).toEqual([]);
     run(frame({ type: "agent_start" }, 2));
     const parked = run(
       frame(
@@ -95,10 +89,9 @@ describe("adapter session-state cases", () => {
     expect(resumed.map((d) => d.kind)).toEqual(["extension.state", "provider.rateLimits", "turn.open"]);
     expect(resumed[0]).toMatchObject({ payload: { parked: false } });
   });
-  it("hydrates the attach snapshot goal and keeps child streams from publishing session state", () => {
+  it("does not push the attach snapshot goal: the composer reads it through RPC", () => {
     const adapter = new DaemonEventAdapter();
-    expect(adapter.hydrate({ isStreaming: false, goal }, "attach:0").map((e) => e.type)).toEqual(["delta"]);
-    expect(new PrimeEventTranslator("child").translate({ type: "delta", delta: goalState(goal) })).toEqual([]);
+    expect(adapter.hydrate({ isStreaming: false, goal }, "attach:0")).toEqual([]);
   });
 });
 

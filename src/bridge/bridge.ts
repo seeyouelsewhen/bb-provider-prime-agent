@@ -311,13 +311,11 @@ export class PrimeBridge {
     this.feed = new Projection<Session>(
       daemon,
       () => this.sessions.values(),
-      (thread, deltas) => this.deltas(thread, deltas),
       (s, events) => this.emit(s, s, events),
       () => {
         childRosterChanged(this);
         for (const s of this.sessions.values()) void this.driveChildren(s);
       },
-      ownBuildId(),
     );
   }
   working(childId: string): boolean {
@@ -368,7 +366,6 @@ export class PrimeBridge {
 
   /** A worker replacement rebinds the session; a closed worker loses it (and a closed child's card). */
   private onDaemonFrame(frame: Frame): void {
-    this.feed.onFrame(frame);
     if (frame.type === "daemon_closing") {
       for (const s of this.sessions.values())
         this.emit(s, s, [
@@ -842,6 +839,7 @@ export class PrimeBridge {
       else {
         const run = s.adapter.activeRun;
         if (run) this.enqueue(s, () => [s.translator.accept(request.params.clientRequestId, run)]);
+        else this.answerLateEcho(s, request.params.clientRequestId, echo);
       }
       return { threadId: thread };
     }
@@ -1408,6 +1406,18 @@ export class PrimeBridge {
     }
   }
 
+  /**
+   * bb released a mirrored prompt after the run it belongs to ended (its concurrency limit held it): the prompt is already answered by the
+   * daemon, so the turn bb opened for it is accepted and completed here, empty, and nothing reaches the daemon.
+   */
+  private answerLateEcho(s: Session, clientRequestId: string, text: string): void {
+    const run = `echo:${clientRequestId}`;
+    this.emit(s, s, [{ type: "run.started", runHandle: run }], false, true);
+    this.enqueue(s, () => [s.translator.accept(clientRequestId, run)]);
+    this.emit(s, s, [{ type: "run.completed", runHandle: run, status: "completed" }], false, true);
+    log(`a mirrored prompt was released late and answered without the daemon (${text.length} chars)`);
+  }
+
   /** A prompt typed in another client becomes the user's own message in bb by sending it to the thread as a steer, which bb shows as a message from the user and sends back to this bridge. */
   /** bb took the prompt (or did not): the turn of the other client opens now, with what came after it. */
   private startBuffered(s: Session, accepted?: string): void {
@@ -1483,7 +1493,6 @@ export class PrimeBridge {
       return;
     }
     if (stream === s) this.guard(s);
-    this.feed.observe(s, stream === s ? null : stream.activeId, events);
     if (stream === s) {
       const waiting = s.adapter.awaitingEcho;
       for (const e of events)

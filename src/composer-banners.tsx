@@ -9,7 +9,8 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "../components/ui/button";
 import type { primeAppContract } from "./panel-contract.js";
-import { goalSchema, quotaSchema, type Goal } from "./state.js";
+import { quotaSchema, type Goal } from "./state.js";
+import { useRead } from "./ui/rpc.js";
 import { duration } from "./ui/format.js";
 
 const title = (goal: Goal) =>
@@ -21,10 +22,11 @@ const title = (goal: Goal) =>
 
 function GoalCard({ threadId }: { threadId: string }) {
   const rpc = useRpc<typeof primeAppContract>();
-  const state = goalSchema.nullable().safeParse(experimental_useThreadExtensionState(threadId, "goal"));
-  const goal = state.success ? state.data : null;
+  const read = useRead("goal", { threadId });
+  const goal = read.data ?? null;
   if (!goal) return null;
-  const control = (action: "pause" | "resume" | "clear") => rpc.call("goalControl", { threadId, action });
+  const control = (action: "pause" | "resume" | "clear") =>
+    rpc.call("goalControl", { threadId, action }).finally(() => read.reload());
   return (
     <CollapsibleStackCard
       label="Goal"
