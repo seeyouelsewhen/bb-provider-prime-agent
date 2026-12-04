@@ -165,12 +165,10 @@ const WATCHDOG_MS = 5000,
 const ATTACH = ["attach_snapshot", "event_sequence"];
 /**
  * The daemon this bridge was written against: `daemon_hello.schemaRevision` (pa-types DAEMON_SCHEMA_REVISION) names the
- * command/event shapes, verified on prime-agent 0.10.7. A daemon outside the range is reported, not driven.
+ * command/event shapes. Revision 31 (prime-agent 0.10.7) is the oldest the bridge drives and the newest it was tested with;
+ * a newer daemon runs normally (one notice per session), and a command it no longer knows turns that feature off (daemon-client `unsupported`).
  */
-export const SUPPORTED_DAEMON: { schemaRevision: { min: number; max: number }; minimumAppVersion: string } = {
-  schemaRevision: { min: 31, max: 31 },
-  minimumAppVersion: "0.10.7",
-};
+export const SUPPORTED_DAEMON = { minRevision: 31, testedRevision: 31, minimumAppVersion: "0.10.7" } as const;
 export const EXECUTABLE = "prime-agent";
 /** Sign-in happens inside the TUI (`/login`); prime-agent 0.10.7 has no login subcommand. */
 const LOGIN_COMMAND = EXECUTABLE;
@@ -196,15 +194,11 @@ const health = (
 });
 const installed = () =>
   (process.env.PATH ?? "").split(delimiter).some((dir) => dir && existsSync(join(dir, EXECUTABLE)));
-const schemaSupported = (revision: number | null) =>
-  revision !== null &&
-  revision >= SUPPORTED_DAEMON.schemaRevision.min &&
-  revision <= SUPPORTED_DAEMON.schemaRevision.max;
-const unsupportedDaemon = (appVersion: string | null, revision: number | null) => {
-  const { min, max } = SUPPORTED_DAEMON.schemaRevision;
-  const range = min === max ? `revision ${min}` : `revisions ${min}-${max}`;
-  return `prime-agent ${appVersion ?? "(unknown version)"} speaks daemon schema revision ${revision ?? "(none)"}; this plugin supports ${range} (prime-agent ${SUPPORTED_DAEMON.minimumAppVersion})`;
-};
+const schemaSupported = (revision: number | null) => revision !== null && revision >= SUPPORTED_DAEMON.minRevision;
+const unsupportedDaemon = (appVersion: string | null, revision: number | null) =>
+  `prime-agent ${appVersion ?? "(unknown version)"} speaks daemon schema revision ${revision ?? "(none)"}; this plugin needs revision ${SUPPORTED_DAEMON.minRevision} or newer (prime-agent ${SUPPORTED_DAEMON.minimumAppVersion} or newer)`;
+const NEWER_DAEMON_NOTICE = (appVersion: string | null) =>
+  `Tested with Prime Agent ${SUPPORTED_DAEMON.minimumAppVersion}; you are on ${appVersion ?? "a newer version"}. Report anything that looks wrong.`;
 /** `prime-agent update --check` (pa-cli installer_update.rs run_check): a `Latest:` line and a verdict line; `null` when the check could not run. */
 export function parseUpdateCheck(output: string | null): { latestVersion: string | null; needsUpdate: boolean } {
   const latestVersion = output?.match(/^Latest:\s+(\S+)/m)?.[1] ?? null;
@@ -507,7 +501,10 @@ export class PrimeBridge {
               `no prime-agent daemon socket at ${configured} (PRIME_AGENT_DAEMON_SOCKET); start that daemon`,
             )
           : installed()
-            ? health("unknown", "prime-agent daemon is not running; run `prime-agent list` to start it")
+            ? health(
+                "unknown",
+                "prime-agent daemon is not running; start Prime Agent once with `prime-agent` (and /login)",
+              )
             : health("not_installed", "prime-agent is not installed");
       try {
         // `request` waits for a reconnect that never ends while the daemon is down, so the whole probe is bounded here.
@@ -522,7 +519,7 @@ export class PrimeBridge {
         return health(
           "unknown",
           timedOut
-            ? "the prime-agent daemon does not answer (a stale socket, or it is busy); run `prime-agent list` to start it"
+            ? "the prime-agent daemon does not answer (a stale socket, or it is busy); start Prime Agent once with `prime-agent` (and /login)"
             : `prime-agent daemon unavailable: ${e instanceof Error ? e.message : String(e)}`,
         );
       }
@@ -531,6 +528,14 @@ export class PrimeBridge {
         return health("unsupported_version", unsupportedDaemon(appVersion, schemaRevision), appVersion, {
           canUpdate: true,
         });
+      const missing = this.daemon.missingCore();
+      if (missing.length)
+        return health(
+          "unsupported_version",
+          `prime-agent ${appVersion ?? "(unknown version)"} does not know ${missing.map((c) => `\`${c}\``).join(", ")}, which this plugin needs`,
+          appVersion,
+          { canUpdate: true },
+        );
       // The daemon has no auth-state command; an empty model catalog is what "no provider signed in" looks like.
       const { models } = modelList.parse(
         await this.daemon.request({
@@ -658,7 +663,10 @@ export class PrimeBridge {
 
   /** The daemon's slash commands for a session: the session builtins, prompt templates and `skill:<name>` expansions, which `prompt` expands at admission. */
   private async commands(activeSessionId: string) {
-    const { commands } = commandList.parse(await this.daemon.request({ type: "get_commands", activeSessionId }));
+    const { commands } = await this.daemon.request({ type: "get_commands", activeSessionId }).then(
+      (reply) => commandList.parse(reply),
+      () => ({ commands: [] }),
+    );
     return [...SESSION_COMMANDS, ...commands].map((c) => ({
       name: c.name,
       description: c.description ?? "",
@@ -1279,7 +1287,20 @@ export class PrimeBridge {
       },
     ]);
     void this.feed.attach(s).finally(() => void this.driveChildren(s));
+    const { schemaRevision, appVersion } = this.daemon;
+    if (
+      schemaRevision !== null &&
+      schemaRevision > SUPPORTED_DAEMON.testedRevision &&
+      !this.noticed.has(s.claim.providerThreadId)
+    ) {
+      this.noticed.add(s.claim.providerThreadId);
+      this.deltas(s.claim.bbThreadId, [
+        { kind: "provider.warning", category: "general", summary: NEWER_DAEMON_NOTICE(appVersion) },
+      ]);
+    }
   }
+  /** Sessions already told that the daemon is newer than the tested one. */
+  private readonly noticed = new Set<string>();
 
   /** The subagents working now as open delegation cards. bb takes an item only inside a turn, so with no run in progress they go in a turn of their own that ends at once; the cards stay open. */
   private openChildren(s: Session, children: ChildSnapshot[], sequence: number): PrimeEvent[] {

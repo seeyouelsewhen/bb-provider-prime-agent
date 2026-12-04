@@ -18,7 +18,7 @@ _Hand Prime a task in bb: it fixes the bug, charts the data and delegates the re
 | -------------- | -------------------------------------------------------- | ----------------------- |
 | macOS or Linux | any recent version, x86_64 or arm64                      | `uname -sm`             |
 | bb             | 0.51 or newer                                            | `bb --version`          |
-| Prime Agent    | 0.10.7                                                   | `prime-agent --version` |
+| Prime Agent    | 0.10.7 or newer                                          | `prime-agent --version` |
 | git            | any                                                      | `git --version`         |
 | Node.js        | 22.19+, 24 or 26, only to run bb without the desktop app | `node -v`               |
 
@@ -28,13 +28,12 @@ _Hand Prime a task in bb: it fixes the bug, charts the data and delegates the re
 
    ```sh
    curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
-   prime-agent --version    # 0.10.7
+   prime-agent --version    # 0.10.7 or newer
    prime-agent              # type /login, then /exit
    ```
 
    The first `prime-agent` run also starts Prime's background service, which bb talks to. If the shell says
-   `prime-agent: command not found`, open a new terminal. If a newer Prime Agent is out, install 0.10.7 with
-   `curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | PRIME_AGENT_VERSION=0.10.7 sh`.
+   `prime-agent: command not found`, open a new terminal.
 
 2. **Install the plugin.** In bb, open **Plugins**, search for **Prime Agent**, and click **Install**. Or use the
    terminal:
@@ -138,8 +137,8 @@ bb plugin outdated                  # is there a newer plugin?
 bb plugin update provider-prime
 ```
 
-This plugin works with Prime Agent 0.10.7. Keep Prime Agent there until a plugin release supports a newer version (see
-[Compatibility](#compatibility)); `prime-agent update` can move it past 0.10.7.
+Prime Agent updates on its own: `prime-agent update`. Newer versions work. The first time a thread runs on a version
+newer than the one this plugin was tested with, it shows one short notice.
 
 ## Uninstall
 
@@ -158,7 +157,7 @@ Prime Agent and your Prime sessions stay. To remove Prime Agent too, delete `~/.
 | `connect ENOENT .../daemon.sock`, or bb says Prime Agent is not running | Prime's background service is not running. Run `prime-agent` once in a terminal, then `/exit`. `prime-agent status` shows whether it runs. |
 | `The prime model catalog is empty` or `No models available`             | Prime is not signed in. Run `prime-agent` and type `/login`.                                                                               |
 | `Refusing to install without confirmation`                              | The install ran without a terminal to confirm in. Add `--yes`.                                                                             |
-| bb says Prime Agent needs an update                                     | Your Prime Agent is not 0.10.7. See [Compatibility](#compatibility).                                                                       |
+| bb says Prime Agent needs an update                                     | Your Prime Agent is older than 0.10.7, or lacks a command the plugin needs (bb names it). Run `prime-agent update`.                        |
 | `bb: command not found`                                                 | Run `npx --package bb-app bb settings cli-command install`, then open a new terminal.                                                      |
 | `prime-agent: command not found`                                        | Open a new terminal, or add `~/.local/bin` to your `PATH`.                                                                                 |
 | `bb is not running at http://127.0.0.1:...`                             | Open the bb app, or run `npx bb-app@latest start`.                                                                                         |
@@ -169,11 +168,14 @@ bb's logs are in `~/.bb/logs/`. Prime's errors name their log file under `~/.pri
 
 ## Compatibility
 
-| Plugin | bb    | Prime Agent |
-| ------ | ----- | ----------- |
-| 0.1.x  | 0.51+ | 0.10.7      |
+| Plugin | bb    | Prime Agent                          |
+| ------ | ----- | ------------------------------------ |
+| 0.2.1+ | 0.51+ | 0.10.7 or newer (tested with 0.10.7) |
+| 0.1.x  | 0.51+ | 0.10.7 only                          |
 
-Other Prime Agent versions are not supported yet. New releases are listed in the [changelog](CHANGELOG.md).
+On a newer Prime Agent, a feature Prime no longer offers turns off instead of breaking the thread. Every week a check runs
+the plugin's tests against the newest Prime Agent from the stable and beta channels; when one fails, it opens an issue
+named "Compatibility: Prime Agent <version>". New releases are listed in the [changelog](CHANGELOG.md).
 
 ## Report a problem
 
@@ -207,8 +209,8 @@ back on. To check whether any plugin causes a problem, `bb plugin safe-mode on` 
 `bb plugin safe-mode off` starts them again.
 
 **Prime Agent release channels.** `prime-agent update --stable` and `prime-agent update --nightly` switch the channel,
-and `prime-agent update --rollback` restores the previous version. This plugin supports Prime Agent 0.10.7 only, so stay
-on that version.
+and `prime-agent update --rollback` restores the previous version. To install one exact version, run
+`curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | PRIME_AGENT_VERSION=0.10.7 sh`.
 
 **Scripts and CI.** Add `--yes` to `bb plugin install`. Prime's sign-in (`/login`) is interactive, so sign in once by
 hand on each machine.

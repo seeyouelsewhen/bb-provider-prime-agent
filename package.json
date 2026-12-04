@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-provider-prime",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "license": "MIT",
   "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads. Unofficial.",
@@ -31,6 +31,7 @@
     "lint": "oxlint --type-aware && uv tool run ruff check skill",
     "format": "oxfmt && uv tool run ruff format skill",
     "test": "vitest run",
+    "compat": "PRIME_COMPAT=1 vitest run tests/compat",
     "check": "npm run typecheck && npm run lint && oxfmt --check && uv tool run ruff format --check skill && npm test",
     "lint:ts": "oxlint --type-aware"
   },

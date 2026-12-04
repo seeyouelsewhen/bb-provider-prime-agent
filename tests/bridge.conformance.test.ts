@@ -69,6 +69,8 @@ interface Fake {
   streaming: boolean;
   /** Command types the daemon never answers (a supervisor that died with its socket still open). */
   mute: Set<string>;
+  /** Command types this daemon does not know: it answers "Unknown daemon command: <type>". */
+  missing: Set<string>;
   /** What `list` answers: the live sessions. */
   listed: Record<string, unknown>[];
   /** get_available_models answers an empty catalog: what a daemon with no signed-in provider looks like. */
@@ -119,6 +121,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     rejectModel: false,
     streaming: false,
     mute: new Set(),
+    missing: new Set(),
     listed: [],
     children: [],
     roster: [],
@@ -137,6 +140,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     },
   };
   const answer = ({ type, ...command }: Command["command"]): unknown => {
+    if (fake.missing.has(type)) throw new Error(`Unknown daemon command: ${type}`);
     switch (type) {
       case "create":
         if (command.noSession)
@@ -2294,7 +2298,7 @@ describe("bridge conformance", () => {
 
     daemon.close();
     fake.close();
-    fake = await fakeDaemon({ ...HELLO, appVersion: "0.12.0", schemaRevision: 32 });
+    fake = await fakeDaemon({ ...HELLO, appVersion: "0.9.0", schemaRevision: 30 });
     vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", fake.path);
     daemon = new DaemonClient(fake.path);
     bridge = bridgeUnderTest(daemon, dataDir);
@@ -2307,15 +2311,67 @@ describe("bridge conformance", () => {
     expect(unsupported.health).toMatchObject({
       status: "unsupported_version",
       statusMessage:
-        "prime-agent 0.12.0 speaks daemon schema revision 32; this plugin supports revision 31 (prime-agent 0.10.7)",
-      installedVersion: "0.12.0",
+        "prime-agent 0.9.0 speaks daemon schema revision 30; this plugin needs revision 31 or newer (prime-agent 0.10.7 or newer)",
+      installedVersion: "0.9.0",
       minimumSupportedVersion: "0.10.7",
       canUpdate: true,
     });
     fake.commands.length = 0;
     const refused = await bridge.request("thread/start", start("thr_12"));
-    expect(refused.error.message).toContain("unsupported_daemon: prime-agent 0.12.0 speaks daemon schema revision 32");
+    expect(refused.error.message).toContain("unsupported_daemon: prime-agent 0.9.0 speaks daemon schema revision 30");
     expect(types(fake)).toEqual([]);
+  });
+  it("runs on a newer daemon: one quiet notice per session, unknown events ignored, a missing optional command only turns its feature off", async () => {
+    daemon.close();
+    fake.close();
+    fake = await fakeDaemon({ ...HELLO, appVersion: "0.12.0", schemaRevision: 32 });
+    fake.missing.add("get_commands").add("heartbeats_list").add("cron_list");
+    vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", fake.path);
+    daemon = new DaemonClient(fake.path);
+    bridge = bridgeUnderTest(daemon, dataDir);
+    await bridge.request("initialize", {
+      protocolVersion: 2,
+      client: { name: "bb", version: "1.0.0" },
+      grammarVersions: [3, 3],
+    });
+    const health = (await bridge.request("provider/health", { providerId: "prime" })).result;
+    expect(health.health.status).toBe("ready");
+    const started = await bridge.request("thread/start", start("thr_new"));
+    expect(started.error).toBeUndefined();
+    await bridge.until(() => deltas(bridge.outbound).some((d) => d.kind === "provider.warning"));
+    fake.push(frame("act-1", 1, { type: "event_from_the_future", anything: 1 }));
+    await bridge.request("turn/start", turn("thr_new", "creq_aaaaaaaaaa", "hi"));
+    const warnings = deltas(bridge.outbound).filter((d) => d.kind === "provider.warning");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatchObject({
+      summary: "Tested with Prime Agent 0.10.7; you are on 0.12.0. Report anything that looks wrong.",
+    });
+    expect(daemon.unsupported.has("get_commands")).toBe(true);
+    const facts = (await bridge.request("provider/health", { providerId: "prime" })).result;
+    expect(facts.health.status).toBe("ready");
+  });
+  it("refuses with a clear message when a core command is missing", async () => {
+    daemon.close();
+    fake.close();
+    fake = await fakeDaemon({ ...HELLO, appVersion: "0.12.0", schemaRevision: 32 });
+    fake.missing.add("prompt");
+    vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", fake.path);
+    daemon = new DaemonClient(fake.path);
+    bridge = bridgeUnderTest(daemon, dataDir);
+    await bridge.request("initialize", {
+      protocolVersion: 2,
+      client: { name: "bb", version: "1.0.0" },
+      grammarVersions: [3, 3],
+    });
+    await bridge.request("thread/start", start("thr_core"));
+    const refused = await bridge.request("turn/start", turn("thr_core", "creq_aaaaaaaaab", "hi"));
+    await bridge.until(() => JSON.stringify(bridge.outbound).includes("does not know"));
+    expect(JSON.stringify([refused, bridge.outbound])).toContain("does not know the `prompt` command");
+    const health = (await bridge.request("provider/health", { providerId: "prime" })).result;
+    expect(health.health).toMatchObject({
+      status: "unsupported_version",
+      statusMessage: expect.stringContaining("`prompt`"),
+    });
   });
   it("provider/installation/status reads the version from the hello and the update channel from `prime-agent update --check`; provider/installation/run hands bb `prime-agent update` as an argv, never a shell string", async () => {
     const bin = join(dataDir, "bin");

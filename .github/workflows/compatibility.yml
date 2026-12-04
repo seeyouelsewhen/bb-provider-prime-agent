@@ -1,0 +1,63 @@
+name: Compatibility
+
+# Does the plugin still work with the newest Prime Agent? Weekly, and on demand.
+# It installs Prime Agent from the stable and the beta release channel (the pre-release builds), starts its daemon without a login and runs
+# the plugin's daemon tests against it (`npm run compat`): handshake, session list, core and optional commands, state and model catalog.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  compatibility:
+    name: Prime Agent ${{ matrix.channel }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, beta]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run the daemon tests against Prime Agent ${{ matrix.channel }}
+        id: compat
+        run: ./scripts/compat.sh ${{ matrix.channel }} 2>&1 | tee compat.log
+        shell: bash
+      - name: Open or update the compatibility issue
+        if: failure() && steps.compat.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ matrix.channel }}
+        shell: bash
+        run: |
+          if [ -f compat.log ]; then out="$(tail -n 40 compat.log)"; else out="(the run wrote no compat.log)"; fi
+          version="$(grep -m1 '^Prime Agent ' compat.log 2>/dev/null | cut -d' ' -f3 || true)"
+          title="Compatibility: Prime Agent ${version:-$CHANNEL}"
+          # The same failure gives the same hash: digits are masked so timings and ids do not count as a change.
+          hash="$(printf '%s' "$out" | sed -E 's/[0-9]+/N/g' | sha256sum | cut -c1-16)"
+          body="The daemon tests failed against Prime Agent ${version:-unknown} (${CHANNEL} channel). Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          \`\`\`
+          ${out}
+          \`\`\`
+          <!-- compat-hash: ${hash} -->"
+          number="$(gh issue list --state open --limit 200 --json number,title | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')"
+          if [ -z "$number" ]; then
+            gh issue create --title "$title" --body "$body"
+            exit 0
+          fi
+          last="$(gh issue view "$number" --json body,comments | jq -r '[.body, .comments[].body] | map(select(contains("compat-hash:"))) | last // ""' | sed -n 's/.*compat-hash: \([0-9a-f]*\).*/\1/p' | tail -n1)"
+          if [ "$last" = "$hash" ]; then
+            echo "Issue #$number already reports this failure."
+          else
+            gh issue comment "$number" --body "$body"
+          fi

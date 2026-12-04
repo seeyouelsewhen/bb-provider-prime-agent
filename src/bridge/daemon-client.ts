@@ -13,6 +13,59 @@ export class DaemonError extends Error {
     super(detail ? `prime daemon: ${code}: ${detail}` : `prime daemon: ${code}`);
   }
 }
+/** The commands without which the plugin cannot drive a session at all. Every other command is optional: a daemon that does not know it loses that feature only. */
+export const CORE_COMMANDS = [
+  "list",
+  "create",
+  "attach",
+  "detach",
+  "prompt",
+  "abort",
+  "get_state",
+  "get_available_models",
+] as const;
+/** The other commands the bridge sends: each one feeds one feature (heartbeats, subagents, shells, stats, queue, models, ...) that goes away alone when the daemon does not know it. */
+export const OPTIONAL_COMMANDS = [
+  "abort_compaction",
+  "append_custom_message",
+  "cancel_rlm_child",
+  "compact",
+  "cron_list",
+  "delete_rlm_subagent",
+  "delete_saved_session",
+  "execute_bash",
+  "export_jsonl",
+  "fork",
+  "get_commands",
+  "get_connection_state",
+  "get_context_tree",
+  "get_mcp_connections",
+  "get_rlm_children",
+  "get_session_messages",
+  "get_session_stats",
+  "get_system_prompt",
+  "heartbeat_manage",
+  "heartbeats_list",
+  "kill",
+  "kill_kernel_bash",
+  "list_kernel_bash",
+  "rename",
+  "rename_saved_session",
+  "resume_queue",
+  "roster_subscribe",
+  "send_message",
+  "set_auto_compaction",
+  "set_auto_retry",
+  "set_model",
+  "set_service_tier",
+  "set_thinking_level",
+  "steer",
+  "switch_session",
+  "wait_for_idle",
+] as const;
+const TESTED_VERSION = "0.10.7";
+const UNKNOWN_COMMAND = /^Unknown (?:daemon )?command: (\S+)/i;
+
 /** bb forwards bridge stderr to the host-daemon log and keeps a tail for exit diagnostics. */
 export function log(message: string): void {
   process.stderr.write(`prime-bridge: ${message}\n`);
@@ -54,6 +107,12 @@ export class DaemonClient {
   private socket?: Socket;
   private clientId = "";
   appVersion: string | null = null;
+  /** Commands this daemon answered with "Unknown command": the features that need them are off. */
+  readonly unsupported = new Set<string>();
+  /** The core commands this daemon does not know; the plugin cannot work with any. */
+  missingCore(): string[] {
+    return CORE_COMMANDS.filter((c) => this.unsupported.has(c));
+  }
   /** daemon_hello.schemaRevision (pa-types DAEMON_SCHEMA_REVISION): the shape of commands and events this daemon speaks. */
   schemaRevision: number | null = null;
   private sequence = 0;
@@ -147,6 +206,20 @@ export class DaemonClient {
         return;
       }
       const detail = typeof frame.error === "string" ? frame.error : JSON.stringify(frame.error);
+      const unknown = UNKNOWN_COMMAND.exec(detail)?.[1];
+      if (unknown) {
+        if (!this.unsupported.has(unknown)) log(`this prime-agent does not know the command ${unknown}`);
+        this.unsupported.add(unknown);
+        pending.reject(
+          (CORE_COMMANDS as readonly string[]).includes(unknown)
+            ? new DaemonError(
+                "missing_core_command",
+                `prime-agent ${this.appVersion ?? "(unknown version)"} does not know the \`${unknown}\` command, which this plugin needs; use prime-agent ${TESTED_VERSION} or a version this plugin has been updated for`,
+              )
+            : new DaemonError("unsupported_command", unknown),
+        );
+        return;
+      }
       log(
         `${String(frame.command)} rejected: ${detail}${frame.errorInfo ? " " + JSON.stringify(frame.errorInfo) : ""}`,
       );

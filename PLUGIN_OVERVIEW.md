@@ -21,7 +21,7 @@ The plugin talks to the Prime Agent that already runs on the host and changes no
 
 ## Requirements
 
-- Install [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) 0.10.7 on the host machine. If the version does not match, bb says so and does not start new threads.
+- Install [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) 0.10.7 or newer on the host machine, and run `prime-agent` once to start it. Newer versions work; a thread shows one short notice when Prime is newer than the version the plugin was tested with.
 - Sign in: run `prime-agent` and type `/login`.
 - macOS or Linux.
 - Unofficial: not made or endorsed by Prime Intellect or the bb team.

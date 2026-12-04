@@ -41,29 +41,32 @@ the message window for it, which made busy threads flicker. Only the quota notic
 
 **Where to find a feature:**
 
-| Feature                              | Start here                                                                                               |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| Python cell and tool rows            | `src/cell.ts`, `src/code-preview.ts`, `src/notice.ts`, `src/ui/cell-body.tsx`                            |
-| `!cmd` shell turns                   | `src/user-bash.ts`                                                                                       |
-| Subagent threads                     | `src/bridge/child-thread.ts`, `src/ui/cancel-subagent.tsx`, the spawner in `server.ts`                   |
-| Prime sessions page and Open in bb   | `src/ui/sessions-page.tsx`, `src/ui/session-list.ts`, `src/session-catalog.ts`, `src/session-threads.ts` |
-| Info tab, harness tab                | `src/ui/info.tsx`, `src/ui/pushed.tsx`, `src/ui/harness-tab.tsx`                                         |
-| Goal and quota cards                 | `src/composer-banners.tsx`, `src/panel.ts`                                                               |
-| Background tasks and Stop            | `src/bridge/background-task.ts`                                                                          |
-| Hidden forks (side chat and similar) | `src/hidden-fork.ts`                                                                                     |
-| Settings page                        | `src/ui/settings-page.tsx`, `src/prime-settings.ts`                                                      |
-| Skills and prompt templates          | `src/native-roots.ts`, `src/bridge/skill-roots.ts`                                                       |
-| Account usage                        | `src/usage.ts`, `src/usage-source.ts`                                                                    |
-| `bb` kernel module                   | `skill/` (Python), `src/bridge/bb-socket.ts`                                                             |
-| `bb prime` CLI                       | `src/cli.ts`                                                                                             |
+| Feature                                  | Start here                                                                                               |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Python cell and tool rows                | `src/cell.ts`, `src/code-preview.ts`, `src/notice.ts`, `src/ui/cell-body.tsx`                            |
+| `!cmd` shell turns                       | `src/user-bash.ts`                                                                                       |
+| Subagent threads                         | `src/bridge/child-thread.ts`, `src/ui/cancel-subagent.tsx`, the spawner in `server.ts`                   |
+| Prime sessions page and Open in bb       | `src/ui/sessions-page.tsx`, `src/ui/session-list.ts`, `src/session-catalog.ts`, `src/session-threads.ts` |
+| Info tab, harness tab                    | `src/ui/info.tsx`, `src/ui/pushed.tsx`, `src/ui/harness-tab.tsx`                                         |
+| Goal and quota cards                     | `src/composer-banners.tsx`, `src/panel.ts`                                                               |
+| Background tasks and Stop                | `src/bridge/background-task.ts`                                                                          |
+| Hidden forks (side chat and similar)     | `src/hidden-fork.ts`                                                                                     |
+| Settings page                            | `src/ui/settings-page.tsx`, `src/prime-settings.ts`                                                      |
+| Skills and prompt templates              | `src/native-roots.ts`, `src/bridge/skill-roots.ts`                                                       |
+| Compatibility check against a real Prime | `scripts/compat.sh`, `tests/compat/`, `.github/workflows/compatibility.yml`                              |
+| Account usage                            | `src/usage.ts`, `src/usage-source.ts`                                                                    |
+| `bb` kernel module                       | `skill/` (Python), `src/bridge/bb-socket.ts`                                                             |
+| `bb prime` CLI                           | `src/cli.ts`                                                                                             |
 
 `components/`, `lib/` and `hooks/` are copied from bb's component registry. Change them upstream, not here.
 
 ## Rules the code keeps
 
-- **One supported daemon version.** `SUPPORTED_DAEMON` in `src/bridge/bridge.ts` names the daemon schema revision the
-  bridge was written for (31, Prime Agent 0.10.7). Any other revision reports "needs update" and refuses new threads.
-  Raise it only after checking the daemon shapes the bridge reads on the new release.
+- **A minimum Prime version; features are detected by command.** `SUPPORTED_DAEMON` in `src/bridge/bridge.ts` holds
+  the oldest daemon schema revision the bridge drives and the newest it was tested with (both 31, Prime Agent 0.10.7). An
+  older daemon is refused with a clear message. A newer one runs, with one notice per session. A command the daemon no
+  longer knows turns off only its feature (`DaemonClient.unsupported`); a missing core command (`CORE_COMMANDS` in
+  `src/bridge/daemon-client.ts`) is refused by name. Unknown events are ignored.
 - **bb only owns what bb started.** A thread opened on a session another client runs never renames, re-models, unloads
   or kills that session. Archive and delete only detach; Stop aborts the current turn.
 - **A subagent stays its parent's.** Its thread only attaches: it never creates, renames or kills the subagent's
@@ -102,4 +105,6 @@ path of a per-bridge Unix socket. The module finds that file through `RLM_SESSIO
 
 `tests/bridge.conformance.test.ts` drives the bridge against a fake daemon. `tests/replay.test.ts` replays recorded
 daemon streams (`tests/fixtures/*.jsonl`) through the adapter and translator. `scripts/*-live.ts` record new streams from
-a real daemon; see [CONTRIBUTING](../CONTRIBUTING.md).
+a real daemon; see [CONTRIBUTING](../CONTRIBUTING.md). `npm run compat` (`scripts/compat.sh`) installs Prime Agent from a release
+channel, starts its daemon without signing in and runs `tests/compat/` against it; the Compatibility workflow does this
+every week for the stable and beta channels and opens or updates an issue when it fails.

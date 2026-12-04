@@ -2,6 +2,16 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.1] - 2026-12-04
+
+- Works with newer Prime Agent versions, not only 0.10.7. When Prime is newer than the version the plugin was tested
+  with, each thread shows one quiet notice.
+- A feature that a newer Prime no longer offers turns off instead of breaking the thread.
+- If Prime Agent is too old, or lacks a command the plugin needs, bb says so clearly and names what is missing.
+- A weekly check runs the plugin's tests against the newest Prime Agent from the stable and beta channels and opens an
+  issue when one fails.
+- The "Prime Agent is not running" hint now says to start Prime once with `prime-agent` and sign in.
+
 ## [0.2.0] - 2026-12-04
 
 - Busy threads flicker less: cost, heartbeats, Prime's harness and the goal no longer reach the Info tab through the

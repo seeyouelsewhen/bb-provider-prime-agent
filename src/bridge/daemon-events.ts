@@ -9,7 +9,7 @@ import type {
   ErrorInfo,
   AutoCompact,
 } from "../events.js";
-import type { SessionEvent } from "./daemon-client.js";
+import { log, type SessionEvent } from "./daemon-client.js";
 import { quotaPark, quotaState } from "../state.js";
 import type { AttachState, ChildSnapshot, TranscriptMessage } from "../daemon-schemas.js";
 import { classifyCell, type CellDetails } from "../cell.js";
@@ -165,6 +165,13 @@ export interface Segment {
   compaction?: true;
   events: PrimeEvent[];
 }
+
+const logged = new Set<string>();
+const logOnce = (message: string): void => {
+  if (logged.has(message)) return;
+  logged.add(message);
+  log(message);
+};
 
 export class DaemonEventAdapter {
   private run?: string;
@@ -717,6 +724,7 @@ export class DaemonEventAdapter {
         return out;
       }
       default:
+        logOnce(`ignoring daemon event ${e.type}`);
         return out;
     }
   }
