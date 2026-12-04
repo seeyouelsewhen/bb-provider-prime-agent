@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.2] - 2026-12-04
+
+- CI: GitHub Actions updated to current versions.
+
 ## [0.2.1] - 2026-12-04
 
 - Works with newer Prime Agent versions, not only 0.10.7. When Prime is newer than the version the plugin was tested
