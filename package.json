@@ -1,16 +1,16 @@
 {
   "name": "bb-plugin-provider-prime",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "license": "MIT",
-  "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads",
+  "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads. Unofficial.",
   "engines": {
     "bb": ">=0.51.0",
     "bbPluginSdk": ">=0.6.216"
   },
   "bb": {
     "name": "Prime Agent provider",
-    "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads",
+    "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads. Unofficial.",
     "branding": {
       "icon": "./icons/prime-agent.svg"
     },

@@ -2,7 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
-## [0.1.0] - Unreleased
+## [0.1.1] - 2026-12-04
+
+- The marketplace description says the plugin is unofficial.
+
+## [0.1.0] - 2026-12-04
 
 First public release, for bb 0.51 and Prime Agent 0.10.7.
 
