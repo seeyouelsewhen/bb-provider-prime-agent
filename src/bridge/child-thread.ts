@@ -22,7 +22,7 @@ export interface BridgeInternals {
   /** The roster says this subagent still owes its parent work. */
   working(childId: string): boolean;
   /** Whether the bb thread is still open and no server move is stopping it: tells the Stop button from archive, delete and server move. */
-  isLive(thread: string): Promise<"live" | "gone" | "unknown">;
+  isLive(thread: string): Promise<"live" | "gone" | "deleted" | "unknown">;
   imageDir: string;
   notify(method: string, params: unknown): void;
   deltas(threadId: string, deltas: ThreadDelta[]): void;

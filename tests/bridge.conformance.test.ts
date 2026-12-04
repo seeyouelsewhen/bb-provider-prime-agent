@@ -270,7 +270,7 @@ const SLICES = /^provider-prime\/(link|heartbeats|schedules|usage|harness)$/;
 type Outbound = { id?: string | number; method?: string; params?: any; result?: any; error?: any };
 /** The bridge entry driven through handleLine; outbound lines are collected in order. */
 function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false) {
-  const control = { refuse: "", live: true, failFirst: false, collapseWhitespace: false, hold: false };
+  const control = { refuse: "", live: true, deleted: false, failFirst: false, collapseWhitespace: false, hold: false };
   /** Turns bb has queued (its concurrency limit) and not yet released to the bridge. */
   const held: (() => void)[] = [];
   const outbound: Outbound[] = [];
@@ -317,7 +317,7 @@ function bridgeUnderTest(daemon: DaemonClient, dataDir: string, handover = false
       for (const wake of waiters) wake();
     },
     tell,
-    async () => (control.live ? "live" : "gone"),
+    async () => (control.deleted ? "deleted" : control.live ? "live" : "gone"),
   );
   logic.start({ pluginId: "provider-prime", dataDir, tempDir: dataDir, ...(handover ? { handover } : {}) });
   let id = 0;
@@ -1614,6 +1614,65 @@ describe("bridge conformance", () => {
       .filter((d) => d.kind === "item.open" && "item" in d && d.item.type === "delegation")
       .map((d) => (d as { item: { label: string } }).item.label);
     expect(open.sort()).toEqual(["a: task a", "b: task b", "e: task e"]);
+  });
+
+  it("a parent whose subagent is always working still swaps: a running child does not make the process busy", async () => {
+    const child = { id: "w", status: "running", activeSessionId: "act-w", sessionName: "w", label: "task w" };
+    fake.children = [child];
+    fake.roster = [{ agentId: "act-w", status: "running", summary: { sessionId: "s-w", rlmChildId: "w" } }];
+    await bridge.request("thread/start", start("thr_family"));
+    await bridge.settled((d) => d.kind === "item.open" && "item" in d && d.item.type === "delegation");
+    fake.push(frame("act-w", 1, { type: "agent_start" }));
+    fake.push(
+      frame("act-w", 2, {
+        type: "tool_execution_start",
+        toolCallId: "k1",
+        toolName: "python_repl",
+        args: { code: "1" },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(bridge.logic.idle()).toBe(true);
+    expect(bridge.logic.state().threads).toMatchObject([
+      { method: "thread/resume", params: { threadId: "thr_family" } },
+    ]);
+  });
+
+  it("a deleted bb thread loses its link record when it is stopped; the Prime session file stays", async () => {
+    const claims = new ClaimStore(join(dataDir, "claims"));
+    await bridge.request("thread/start", start("thr_deleted"));
+    expect(await claims.get("thr_deleted")).toBeDefined();
+    bridge.control.deleted = true;
+    await bridge.request("thread/stop", {
+      threadId: "thr_deleted",
+      providerThreadId: SESSION,
+      intent: "release",
+      activeTurnId: null,
+    });
+    expect(await claims.get("thr_deleted")).toBeUndefined();
+    expect(await claims.session(SESSION)).toBeUndefined();
+    expect(existsSync(fake.sessionFile)).toBe(true);
+  });
+
+  it("deleting a bb thread removes its link record whether it is idle, unloaded or running, and an archived one keeps it", async () => {
+    const claims = new ClaimStore(join(dataDir, "claims"));
+    const base = (threadId: string) => ({ threadId, providerThreadId: SESSION });
+    await bridge.request("thread/start", start("thr_idle_deleted"));
+    bridge.control.live = false;
+    await bridge.request("thread/archive", base("thr_idle_deleted"));
+    expect(await claims.get("thr_idle_deleted")).toBeDefined();
+    bridge.control.deleted = true;
+    await bridge.request("thread/archive", base("thr_idle_deleted"));
+    expect(await claims.get("thr_idle_deleted")).toBeUndefined();
+
+    bridge.control.deleted = false;
+    bridge.control.live = true;
+    await bridge.request("thread/start", start("thr_run_deleted"));
+    fake.push(frame("act-2", 1, { type: "agent_start" }));
+    bridge.control.deleted = true;
+    await bridge.request("thread/stop", { ...base("thr_run_deleted"), intent: "interrupt", activeTurnId: null });
+    expect(await claims.get("thr_run_deleted")).toBeUndefined();
+    expect(existsSync(fake.sessionFile)).toBe(true);
   });
 
   it("a subagent whose record says done but whose session is still working stays open in bb until the roster says idle", async () => {

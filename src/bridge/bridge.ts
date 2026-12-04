@@ -75,6 +75,7 @@ import { stopBackgroundTask } from "./background-task.js";
 import { promptParts } from "./prompt-parts.js";
 import { holdsPythonSkill } from "./skill-roots.js";
 import { ownBuildId } from "./build-watch.js";
+import { sweepClaims, type Presence } from "./claim-sweep.js";
 import { BridgeShim } from "./shim.js";
 import { LOGIC_CONTRACT, type BridgeLogic, type LogicFactory, type LogicState } from "./logic-contract.js";
 import { userBashCommand } from "../user-bash.js";
@@ -349,8 +350,9 @@ export class PrimeBridge {
         "",
         SHOW_TIMEOUT_MS,
       ),
-    ) as { id: string; title: string | null }[];
-    const found = listed.find((t) => t.title?.startsWith(`${child.sessionName}: `));
+    ) as { id: string; title: string | null; status?: string }[];
+    // A thread in error is bound to a dead process (the server replaces it); the live one is the newer thread with the same title.
+    const found = listed.find((t) => t.status !== "error" && t.title?.startsWith(`${child.sessionName}: `));
     if (found) this.childThreads.set(child.id, found.id);
     else this.childThreadMisses.set(child.id, Date.now());
     return found?.id;
@@ -745,7 +747,8 @@ export class PrimeBridge {
       // Only a session the claim says bb created is let go: with no claim, or one from before the flag, it may belong to the TUI.
       if ((attached?.claim ?? (await this.claims.get(thread)))?.adopted === false)
         await this.unload(request.params.providerThreadId);
-      if (request.method === "thread/discard") await this.claims.delete(thread);
+      if (request.method === "thread/discard" || (await this.isLive(thread)) === "deleted")
+        await this.claims.delete(thread);
       return {};
     }
     const s = this.session(thread, request.params.providerThreadId);
@@ -766,7 +769,8 @@ export class PrimeBridge {
     if (request.method === "thread/stop") {
       // bb marks a thread archived or deleted before it stops it, and the stop looks the same to the provider. A session another client runs is therefore aborted only for a thread that is still live (the Stop button); for an archived or deleted thread bb's turn ends and the session goes on. Either way bb forgets the thread on the provider after a stop (agent-runtime `forgetThreadRuntimeStateForProviderState`: events for it are dropped from then on), so the bridge lets go of the session.
       const stop = request.params.intent === "interrupt";
-      const live = !s.claim.adopted || !stop ? "live" : await this.isLive(thread);
+      const bbSays = await this.isLive(thread);
+      const live = stop && !s.claim.adopted ? "live" : bbSays;
       try {
         const run = s.adapter.activeRun;
         if (stop && run && request.params.activeTurnId !== null) {
@@ -808,6 +812,8 @@ export class PrimeBridge {
         return { ok: true };
       } finally {
         await this.release(s);
+        // bb deleted the thread: its link record goes (the Prime session and its file stay).
+        if (bbSays === "deleted") await this.claims.delete(thread);
       }
     }
     if (s.history && request.method === "turn/start") {
@@ -1655,6 +1661,10 @@ export class PrimeBridge {
    * A subagent that is running does not count: its card and its child thread are closed and shown again from the daemon's state, as a
    * thread/resume does.
    */
+  hasSession(thread: string): boolean {
+    return this.sessions.has(thread);
+  }
+
   idle(): boolean {
     if (!this.initialized || this.busy.size || this.bbCalls || this.interactions.pending()) return false;
     for (const s of this.sessions.values())
@@ -1715,7 +1725,7 @@ export class PrimeBridge {
   }
 }
 
-type ThreadIsLive = (threadId: string) => Promise<"live" | "gone" | "unknown">;
+type ThreadIsLive = (threadId: string) => Promise<"live" | "gone" | "deleted" | "unknown">;
 type Tell = (
   threadId: string,
   text: string,
@@ -1769,7 +1779,16 @@ const threadIsLive: ThreadIsLive = async (threadId) => {
     ]);
     return stopIntent(JSON.parse(shown), JSON.parse(move));
   } catch (error) {
-    return /not found|404/i.test(error instanceof Error ? error.message : "") ? "gone" : "unknown";
+    return /not found|404/i.test(error instanceof Error ? error.message : "") ? "deleted" : "unknown";
+  }
+};
+
+const threadPresence = async (threadId: string): Promise<Presence> => {
+  try {
+    const shown = JSON.parse(await runBb(["thread", "show", threadId, "--json"], "", SHOW_TIMEOUT_MS));
+    return shown?.thread?.deletedAt ? "deleted" : "present";
+  } catch (error) {
+    return /not found|404/i.test(error instanceof Error ? error.message : "") ? "deleted" : "unknown";
   }
 };
 
@@ -1829,6 +1848,10 @@ export function createPrimeLogic(
       bridge.dataDir = context.dataDir;
       bridge.claims = new ClaimStore(join(context.dataDir, "claims"));
       if (context.handover) return;
+      void sweepClaims(context.dataDir, bridge.claims, threadPresence, (thread) => bridge.hasSession(thread)).then(
+        (removed) => removed && log(`removed ${removed} link records of deleted bb threads`),
+        (error: unknown) => log(`link record sweep failed: ${String(error)}`),
+      );
     },
     idle: () => bridge.idle(),
     state: () => bridge.state(),

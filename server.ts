@@ -2,6 +2,7 @@ import { PRIME_NATIVE_ROOTS_DECLARATION } from "./src/native-roots.js";
 import { RenameBackoff } from "./src/rename-backoff.js";
 import { serialPerKey } from "./src/serial.js";
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { deadChildren, type ChildThreadRow } from "./src/dead-children.js";
 import { forkWorkerToUnload, isHiddenFork } from "./src/hidden-fork.js";
 import {
   factsTag,
@@ -227,6 +228,65 @@ export default function plugin(bb: BbPluginApi): void {
       return host.call("setDaemonSwitch", change, { hostId, timeoutMs: 30000 });
     },
   });
+  /** A bb thread attached to one Prime subagent, a child of the parent thread. */
+  async function spawnChildThread(
+    parent: { id: string; projectId: string; environmentId: string | null },
+    childRef: string,
+    parentSessionId: string,
+    label: string,
+  ): Promise<string> {
+    const child = await bb.sdk.threads.spawn({
+      projectId: parent.projectId,
+      providerId: "prime",
+      parentThreadId: parent.id,
+      parentNotifications: "off",
+      visibility: "visible",
+      title: label,
+      environment: { type: "reuse", environmentId: parent.environmentId! },
+      pluginMetadata: { prime: { sessionId: childRef, parentSessionId } },
+      input: [
+        {
+          type: "text",
+          text: `[bb thread attached to Prime subagent ${label}]`,
+          visibility: "agent-only",
+          mentions: [],
+        },
+      ],
+    });
+    return child.id;
+  }
+  /** After a bb restart a child thread of a running subagent can stay in error, bound to a dead process; a fresh thread takes its place and the dead one is archived. The subagent is never touched. */
+  async function replaceDeadChildThreads(parent: {
+    id: string;
+    projectId: string;
+    environmentId: string | null;
+  }): Promise<void> {
+    const listed = await bb.sdk.threads.list({ parentThreadId: parent.id, limit: 200 });
+    const children: ChildThreadRow[] = [];
+    for (const t of listed.filter((t) => t.providerId === "prime" && t.status === "error")) {
+      const prime = childThreadMetadata(await bb.sdk.threads.getPluginMetadata({ threadId: t.id }));
+      if (prime) children.push({ id: t.id, status: t.status, title: t.title ?? null, prime });
+    }
+    if (!children.length) return;
+    const roster = await readRoster();
+    const key = (sessionId: string) => `revived:${sessionId}`;
+    const last = new Map<string, number>();
+    for (const c of children)
+      last.set(c.prime.sessionId, (await bb.storage.kv.get<number>(key(c.prime.sessionId))) ?? 0);
+    const running = (sessionId: string) =>
+      roster.sessions.some((r) => [r.workerId, r.childId, r.sessionId].includes(sessionId) && r.status === "running");
+    for (const dead of deadChildren(children, running, (id) => last.get(id), Date.now())) {
+      await bb.storage.kv.set(key(dead.prime.sessionId), Date.now());
+      const fresh = await spawnChildThread(
+        parent,
+        dead.prime.sessionId,
+        dead.prime.parentSessionId,
+        dead.title ?? "subagent",
+      );
+      await bb.storage.kv.set(`child:${dead.prime.sessionId}`, fresh);
+      await bb.sdk.threads.archive({ threadId: dead.id });
+    }
+  }
   let loggedEvent = false;
   for (const type of ["thread.archived", "thread.deleted"] as const)
     bb.events.on(type, async ({ thread }) => {
@@ -317,6 +377,9 @@ export default function plugin(bb: BbPluginApi): void {
         if (done) renames.succeeded(thread.id);
         else renames.failed(thread.id, thread.title);
       }
+      await replaceDeadChildThreads(thread).catch((e: unknown) =>
+        console.info(`prime: dead-child check failed: ${String(e)}`),
+      );
       const cursor = `delegations:${thread.id}`;
       for (let afterSeq = (await bb.storage.kv.get<number>(cursor)) ?? 0; ;) {
         const rows = await bb.sdk.threads.events.list({
@@ -331,25 +394,7 @@ export default function plugin(bb: BbPluginApi): void {
           const { childRef, label } = row.data.item;
           const key = `child:${childRef}`;
           if (await bb.storage.kv.get<string>(key)) continue;
-          const child = await bb.sdk.threads.spawn({
-            projectId: thread.projectId,
-            providerId: "prime",
-            parentThreadId: thread.id,
-            parentNotifications: "off",
-            visibility: "visible",
-            title: label,
-            environment: { type: "reuse", environmentId: thread.environmentId },
-            pluginMetadata: { prime: { sessionId: childRef, parentSessionId: row.data.providerThreadId } },
-            input: [
-              {
-                type: "text",
-                text: `[bb thread attached to Prime subagent ${label}]`,
-                visibility: "agent-only",
-                mentions: [],
-              },
-            ],
-          });
-          await bb.storage.kv.set(key, child.id);
+          await bb.storage.kv.set(key, await spawnChildThread(thread, childRef, row.data.providerThreadId, label));
         }
         if (!rows.length) return;
         afterSeq = rows[rows.length - 1]!.seq;

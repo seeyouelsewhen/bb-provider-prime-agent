@@ -76,7 +76,7 @@ the message window for it, which made busy threads flicker. Only the quota notic
 - **Hidden forks are not sessions of their own.** A Prime thread that bb or another plugin forks to work aside (bb's
   side chat, for example) is left off the sessions page, and its Prime worker is unloaded when the fork is archived or
   deleted.
-- **The plugin stores very little:** one record per thread (which bb thread belongs to which session file), images from
+- **The plugin stores very little:** one record per thread (which bb thread belongs to which session file; removed when the bb thread is deleted, `src/bridge/claim-sweep.ts`), images from
   tool results, and the `bb` module's files. Everything else is read from the daemon or Prime's session files.
 - **Mirrored rules drift silently.** `levelsFor` and `tiersFor` in `src/bridge/bridge.ts` copy the daemon's rules for
   reasoning levels and service tiers. Re-record the catalog fixture when Prime changes them.

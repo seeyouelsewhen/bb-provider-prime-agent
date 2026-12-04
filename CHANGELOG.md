@@ -2,6 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.6] - 2026-12-04
+
+- A subagent that keeps working after bb restarts gets a fresh thread in bb, so it shows as running again.
+- Deleting a thread also removes the plugin's record of it.
+
 ## [0.2.5] - 2026-12-04
 
 - Uses the Prime Agent symbol as its icon.
