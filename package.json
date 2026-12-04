@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-provider-prime",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "license": "MIT",
   "description": "Use Prime Agent in bb: its sessions, Python cells and subagents in your threads. Unofficial.",

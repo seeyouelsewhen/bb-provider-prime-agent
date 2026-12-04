@@ -12,27 +12,53 @@ _Hand Prime a task in bb: it fixes the bug, charts the data and delegates the re
 
 > Unofficial community plugin. It is not made or endorsed by Prime Intellect or by the bb team.
 
+## Requirements
+
+| You need       | Version                                                  | Check                   |
+| -------------- | -------------------------------------------------------- | ----------------------- |
+| macOS or Linux | any recent version, x86_64 or arm64                      | `uname -sm`             |
+| bb             | 0.51 or newer                                            | `bb --version`          |
+| Prime Agent    | 0.10.7                                                   | `prime-agent --version` |
+| git            | any                                                      | `git --version`         |
+| Node.js        | 22.19+, 24 or 26, only to run bb without the desktop app | `node -v`               |
+
 ## Install
 
-1. Install Prime Agent and sign in:
+1. **Install Prime Agent, start it once, and sign in.**
 
    ```sh
    curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
-   prime-agent        # then type /login
+   prime-agent --version    # 0.10.7
+   prime-agent              # type /login, then /exit
    ```
 
-2. Install the plugin: in bb, open **Plugins**, search for **Prime Agent**, and click **Install**. Or install it
-   straight from GitHub:
+   The first `prime-agent` run also starts Prime's background service, which bb talks to. If the shell says
+   `prime-agent: command not found`, open a new terminal. If a newer Prime Agent is out, install 0.10.7 with
+   `curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | PRIME_AGENT_VERSION=0.10.7 sh`.
+
+2. **Install the plugin.** In bb, open **Plugins**, search for **Prime Agent**, and click **Install**. Or use the
+   terminal:
 
    ```sh
    bb plugin install git:https://github.com/seeyouelsewhen/bb-provider-prime-agent.git
    ```
 
-   bb asks you to confirm, because plugins run with full trust on your machine.
+   bb asks you to confirm, because plugins run with full trust on your machine. In a script, add `--yes`. To install a
+   specific release, add its tag: `...bb-provider-prime-agent.git@v0.1.2`.
 
-3. In bb, start a new thread and choose **Prime Agent**.
+   No `bb` command? In bb, open **Settings → General → bb CLI** and click **Install**, or run
+   `npx --package bb-app bb settings cli-command install`.
 
-You need bb 0.51 or newer, Prime Agent 0.10.7, and macOS or Linux.
+3. **Start a thread** in bb and choose **Prime Agent**.
+
+### Linux server, without the desktop app
+
+```sh
+npx bb-app@latest start                                # keep it running (tmux, systemd, ...)
+npx --package bb-app bb settings cli-command install   # puts bb on your PATH
+```
+
+Then follow steps 1 and 2 above. bb prints its address when it starts; `npx bb-app stop` stops it.
 
 ## What you get
 
@@ -92,13 +118,74 @@ Stop button stops the current turn; send a message from bb afterwards to keep fo
 archiving or deleting its bb thread only closes the thread. To end the subagent, choose **Cancel subagent** in the
 thread menu.
 
-**bb says Prime Agent is not running.** Run `prime-agent list` once; it starts Prime in the background.
-
-**bb says Prime Agent needs an update.** This version of the plugin works with Prime Agent 0.10.7. A newer Prime Agent
-needs a newer plugin.
-
 **Does anything leave my machine?** The plugin talks only to Prime Agent on your machine. One exception: to show your
 account limits, it reads Prime's sign-in and asks Anthropic or ChatGPT for your usage.
+
+## Check that it works
+
+```sh
+bb plugin list | grep -A1 provider-prime    # provider-prime@0.1.2  running
+bb provider list                            # a row: prime  Prime Agent
+bb provider models prime                    # your Prime models
+```
+
+If the last command prints `No models available`, Prime is not signed in: run `prime-agent` and type `/login`.
+
+## Upgrade
+
+```sh
+bb plugin outdated                  # is there a newer plugin?
+bb plugin update provider-prime
+```
+
+This plugin works with Prime Agent 0.10.7. Keep Prime Agent there until a plugin release supports a newer version (see
+[Compatibility](#compatibility)); `prime-agent update` can move it past 0.10.7.
+
+## Uninstall
+
+```sh
+bb plugin remove provider-prime
+rm -r ~/.agents/skills/bb           # the bb skill the plugin added
+```
+
+Prime Agent and your Prime sessions stay. To remove Prime Agent too, delete `~/.local/bin/prime-agent` and
+`~/.local/share/prime-agent`. Delete `~/.prime/agent` only if you also want to lose your sessions and sign-in.
+
+## Troubleshooting
+
+| You see                                                                 | What to do                                                                                                                                 |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `connect ENOENT .../daemon.sock`, or bb says Prime Agent is not running | Prime's background service is not running. Run `prime-agent` once in a terminal, then `/exit`. `prime-agent status` shows whether it runs. |
+| `The prime model catalog is empty` or `No models available`             | Prime is not signed in. Run `prime-agent` and type `/login`.                                                                               |
+| `Refusing to install without confirmation`                              | The install ran without a terminal to confirm in. Add `--yes`.                                                                             |
+| bb says Prime Agent needs an update                                     | Your Prime Agent is not 0.10.7. See [Compatibility](#compatibility).                                                                       |
+| `bb: command not found`                                                 | Run `npx --package bb-app bb settings cli-command install`, then open a new terminal.                                                      |
+| `prime-agent: command not found`                                        | Open a new terminal, or add `~/.local/bin` to your `PATH`.                                                                                 |
+| `bb is not running at http://127.0.0.1:...`                             | Open the bb app, or run `npx bb-app@latest start`.                                                                                         |
+| `npx bb-app` fails with a Node.js error                                 | Install Node.js 22.19 or newer.                                                                                                            |
+| `provider-prime` is missing from `bb plugin list`                       | Run the install again; `bb plugin install-jobs` shows what happened.                                                                       |
+
+bb's logs are in `~/.bb/logs/`. Prime's errors name their log file under `~/.prime/agent/logs/`.
+
+## Compatibility
+
+| Plugin | bb    | Prime Agent |
+| ------ | ----- | ----------- |
+| 0.1.x  | 0.51+ | 0.10.7      |
+
+Other Prime Agent versions are not supported yet. New releases are listed in the [changelog](CHANGELOG.md).
+
+## Report a problem
+
+Open an issue at https://github.com/seeyouelsewhen/bb-provider-prime-agent/issues and include the output of:
+
+```sh
+bb --version; prime-agent --version; uname -sm
+bb plugin list | grep -A2 provider-prime
+prime-agent status
+```
+
+Remove tokens and private paths first. For security problems, see [SECURITY.md](SECURITY.md).
 
 ## From source
 
@@ -111,8 +198,7 @@ npm install
 bb plugin install .
 ```
 
-To update a source install: `git pull && bb plugin build . && bb plugin reload provider-prime`. Prime Agent updates
-itself; bb's update button runs `prime-agent update` for you.
+To update a source install: `git pull && bb plugin build . && bb plugin reload provider-prime`.
 
 ## More
 

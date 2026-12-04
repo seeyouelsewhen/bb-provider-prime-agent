@@ -2,6 +2,13 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.1.2] - 2026-12-04
+
+- Docs: a full install guide in the README: requirements, install on a desktop or a Linux server, a first-run sign-in,
+  how to check, upgrade and uninstall, troubleshooting for common messages, compatibility, and how to report a problem.
+- Docs: fixed the advice for "Prime Agent is not running": run `prime-agent` once (on a new machine, `prime-agent list`
+  does not start it).
+
 ## [0.1.1] - 2026-12-04
 
 - The marketplace description says the plugin is unofficial.
