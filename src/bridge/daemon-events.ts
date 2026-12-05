@@ -221,6 +221,11 @@ export class DaemonEventAdapter {
   private parked = false;
   private message?: string;
   private model?: string;
+  /** The model the session replied with last (or reported at attach). */
+  get modelRef(): { provider: string; id: string } | undefined {
+    const at = this.model?.indexOf("/") ?? -1;
+    return this.model && at > 0 ? { provider: this.model.slice(0, at), id: this.model.slice(at + 1) } : undefined;
+  }
   private contextWindow: number | null = null;
   private open = new Map<string, { channel: Channel; text: string }>();
   private tools = new Map<string, string>();

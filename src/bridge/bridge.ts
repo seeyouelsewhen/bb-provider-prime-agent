@@ -335,6 +335,14 @@ export class PrimeBridge {
     this.toolCalls.resolvePendingToolCalls(scope as Session, reason);
   }
 
+  /** `bb thread update --model`: the picker of a subagent's thread shows the model its session runs. */
+  syncThreadModel(thread: string, model: string, level: string | undefined): void {
+    void this.bb(["thread", "update", thread, "--model", model, ...(level ? ["--reasoning-level", level] : [])]).catch(
+      (error: unknown) =>
+        log(`could not set the model of ${thread}: ${error instanceof Error ? error.message : String(error)}`),
+    );
+  }
+
   /** `bb prime rebind`: bb binds the thread to this process with a hidden message, which the child thread answers by itself. */
   rebind(thread: string): void {
     void this.bb(["prime", "rebind", thread]).catch((error: unknown) =>

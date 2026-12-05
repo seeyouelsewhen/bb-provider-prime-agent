@@ -243,6 +243,25 @@ export default function plugin(bb: BbPluginApi): void {
       return host.call("setDaemonSwitch", change, { hostId, timeoutMs: 30000 });
     },
   });
+  /** The model (bb's selector string) and thinking level a subagent session runs, from the roster of the machine it lives on. */
+  async function childModel(
+    environmentId: string | null,
+    childRef: string,
+  ): Promise<{ model?: string; level?: string } | undefined> {
+    if (!environmentId) return undefined;
+    try {
+      const { hostId } = await bb.sdk.environments.get({ environmentId });
+      const { sessions } = await host.call("roster", null, call(hostId));
+      const row = sessions.find((r) => r.workerId === childRef || r.sessionId === childRef);
+      if (!row?.model) return undefined;
+      return {
+        model: JSON.stringify([row.model.provider, row.model.id]),
+        ...(row.thinking ? { level: row.thinking === "off" ? "none" : row.thinking } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
   /** A bb thread attached to one Prime subagent, a child of the parent thread. */
   async function spawnChildThread(
     parent: { id: string; projectId: string; environmentId: string | null },
@@ -250,7 +269,11 @@ export default function plugin(bb: BbPluginApi): void {
     parentSessionId: string,
     label: string,
   ): Promise<string> {
+    // The thread's picker starts on what the subagent really runs (else bb would show the parent's model).
+    const running = await childModel(parent.environmentId, childRef);
     const child = await bb.sdk.threads.spawn({
+      ...(running?.model ? { model: running.model } : {}),
+      ...(running?.level ? { reasoningLevel: running.level } : {}),
       projectId: parent.projectId,
       providerId: "prime",
       parentThreadId: parent.id,

@@ -63,6 +63,8 @@ export interface BridgeInternals {
     threadId: string;
     scope: object;
   }): Promise<BbResult>;
+  /** Sets the model (bb's selector string) and thinking level the thread's picker shows. */
+  syncThreadModel(thread: string, model: string, level: string | undefined): void;
   /** Ends the tool calls still waiting on `scope` (a thread that goes away). */
   dropToolCalls(scope: object, reason: string): void;
 }
@@ -102,6 +104,10 @@ interface ChildThread {
   /** A turn opened for a sent message whose agent_start has not arrived yet. */
   pendingRun?: string;
   tools?: ChildTools;
+  /** The model and thinking level bb's picker shows for this thread (what the subagent session runs, or what the user chose there). */
+  shown?: { model: string; level?: string };
+  /** The model of the session's latest reply (or at attach): the picker follows a CHANGE of it, never the reply itself, so a pick the user made stays. */
+  replyModel?: string;
   skillsRead?: Promise<SkillInfo[]>;
   edits: Map<string, number>;
   bbCalls: number;
@@ -157,7 +163,11 @@ export function attachChildThread(bridge: BridgeInternals, request: ThreadReques
     ![c.adapter.activeRun, c.waiting, c.pendingRun].includes(request.params.expectedTurnId)
   )
     throw new DaemonError("stale_turn", "the turn being steered is no longer active");
-  return turn(bridge, c, request.params.input, request.params.clientRequestId).then(() => ({ threadId: thread }));
+  const picker =
+    "options" in request.params ? (request.params.options as { model?: string; reasoningLevel?: string }) : undefined;
+  return turn(bridge, c, request.params.input, request.params.clientRequestId, picker).then(() => ({
+    threadId: thread,
+  }));
 }
 
 /** `bind`: a spawned thread keeps the snapshot for its first turn/start (bb's spawn marker); a resumed thread hydrates at once. */
@@ -203,6 +213,7 @@ async function attach(
     if (frame.activeSessionId !== c.activeId) return;
     if (c.waiting && frame.event.type === "agent_start") endWaiting(bridge, c);
     emit(bridge, c, dropReportedDiffs(c.adapter.apply(frame), c.edits));
+    followReplies(bridge, c);
     if (c.adapter.pendingEnd) void settleEnd(bridge, c, frame.meta.sequence);
     if (c.adapter.activeRun) c.pendingRun = undefined;
     rewait(bridge, c, frame.meta.sequence);
@@ -224,6 +235,8 @@ async function attach(
   peers.add(peer);
   heldThreads.add(thread);
   serveChildTools(bridge, c, tools);
+  if (info.snapshot.state.model) c.replyModel = selectorOf(info.snapshot.state.model);
+  showModel(bridge, c, info.snapshot.state.model ?? undefined, info.snapshot.state.thinkingLevel);
   bridge.notify("thread/identity", { threadId: thread, providerThreadId: c.sessionId, sessionRestorable: false });
   bridge.deltas(thread, [{ kind: "session.reset" }]);
   emit(bridge, c, await usageBaseline(bridge.daemon, c.activeId));
@@ -360,6 +373,7 @@ async function turn(
   c: ChildThread,
   input: PromptInput[],
   clientRequestId: string,
+  picker?: { model?: string; reasoningLevel?: string },
 ): Promise<void> {
   const snapshot = c.snapshot;
   if (snapshot) {
@@ -378,6 +392,7 @@ async function turn(
   if (isRebind(text)) return answerRebind(bridge, c, clientRequestId);
   if (isRestartResume(input)) return refuse(bridge, c, clientRequestId, RESTART_RESUME_NOTICE);
   await bridge.daemon.request({ type: "attach", activeSessionId: c.activeId, capabilities: ["event_sequence"] });
+  await applyPicker(bridge, c, picker);
   // The turn the thread shows while the subagent is idle but owes work ends; the message opens its own.
   if (c.waiting) endWaiting(bridge, c);
   const runHandle = `run:${clientRequestId}`;
@@ -658,4 +673,54 @@ async function childSkills(bridge: BridgeInternals, c: ChildThread): Promise<Ski
       .then((skills) => (c.translator.skills = skills));
   }
   return c.skillsRead;
+}
+
+/** bb's selector string for a model, as `model/list` gives it. */
+const selectorOf = (model: { provider: string; id: string }): string => JSON.stringify([model.provider, model.id]);
+const bbLevelOf = (level: string | undefined): string | undefined => (level === "off" ? "none" : level);
+const daemonLevelOf = (level: string): string => (level === "none" ? "off" : level);
+
+/** The thread's picker shows what the subagent session really runs: set at attach and whenever its replies come from another model. */
+function showModel(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  model: { provider: string; id: string } | undefined,
+  level?: string,
+): void {
+  if (!model) return;
+  const next = { model: selectorOf(model), ...(bbLevelOf(level) ? { level: bbLevelOf(level)! } : {}) };
+  if (c.shown?.model === next.model && (next.level === undefined || c.shown.level === next.level)) return;
+  c.shown = { model: next.model, level: next.level ?? c.shown?.level };
+  bridge.syncThreadModel(c.thread, next.model, next.level);
+}
+
+/** The session replied from another model than its previous reply (a change in Prime or by the parent): the picker shows it. */
+function followReplies(bridge: BridgeInternals, c: ChildThread): void {
+  const ref = c.adapter.modelRef;
+  if (!ref || selectorOf(ref) === c.replyModel) return;
+  c.replyModel = selectorOf(ref);
+  showModel(bridge, c, ref);
+}
+
+/** A model or level the user picked in the thread's selector applies to the subagent session for this turn. */
+async function applyPicker(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  options: { model?: string; reasoningLevel?: string } | undefined,
+): Promise<void> {
+  if (!options) return;
+  const { model, reasoningLevel: level } = options;
+  if (model && model !== c.shown?.model) {
+    const [provider, modelId] = z.tuple([z.string().min(1), z.string().min(1)]).parse(JSON.parse(model));
+    await bridge.daemon.request({ type: "set_model", activeSessionId: c.activeId, provider, modelId });
+    c.shown = { model, level: c.shown?.level };
+  }
+  if (level && level !== c.shown?.level) {
+    await bridge.daemon.request({
+      type: "set_thinking_level",
+      activeSessionId: c.activeId,
+      level: daemonLevelOf(level),
+    });
+    c.shown = { model: c.shown?.model ?? "", level };
+  }
 }

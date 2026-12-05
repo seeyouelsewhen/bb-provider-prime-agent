@@ -48,6 +48,7 @@ const attachState = z
   .object({
     isStreaming: z.boolean(),
     model: z.object({ id: z.string(), provider: z.string() }).loose().nullable().optional(),
+    thinkingLevel: z.string().optional(),
     contextUsage: contextUsage.nullable().optional(),
     goal: z.unknown().optional(),
     sessionName: z.string().nullable().optional(),

@@ -35,6 +35,7 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     rebinds: string[] = [],
     forwarded: Record<string, unknown>[] = [],
     gate = { current: Promise.resolve() },
+    synced: { thread: string; model: string; level: string | undefined }[] = [],
     listeners: ((frame: SessionEvent) => void)[] = [];
   const daemon = {
     async request(command: Record<string, unknown>) {
@@ -44,7 +45,11 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
           return {
             activeSessionId: "act1",
             snapshot: {
-              state: { isStreaming: opts.streaming === true },
+              state: {
+                isStreaming: opts.streaming === true,
+                model: { provider: "anthropic", id: "claude-haiku-5-5" },
+                thinkingLevel: "medium",
+              },
               lastEventSequence: 7,
               messages: [
                 { role: "user", content: [{ type: "text", text: "task" }] },
@@ -114,8 +119,9 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     deltas: (_thread, d) => deltas.push(...d),
     forwardTool: async (call) => (forwarded.push(call), await gate.current, { content: "tool ran" }),
     dropToolCalls: () => {},
+    syncThreadModel: (thread, model, level) => void synced.push({ thread, model, level }),
   };
-  return { bridge, commands, notices, deltas, event, rebinds, forwarded, gate };
+  return { bridge, commands, notices, deltas, event, rebinds, forwarded, gate, synced };
 }
 const options = { permissionMode: "full", envVars: { PRIME_ATTACH_SESSION_ID: "act1" } } as never;
 const start = (thread: string) =>
@@ -649,5 +655,121 @@ describe("bb tools in a subagent", () => {
       true,
     );
     await releaseChildThreads(bridge);
+  });
+
+  describe("the thread's model picker", () => {
+    const KID = JSON.stringify(["anthropic", "claude-haiku-5-5"]);
+    const pickerTurn = (thread: string, id: string, options: Record<string, unknown>) =>
+      ({
+        id: 2,
+        method: "turn/start",
+        params: {
+          threadId: thread,
+          providerThreadId: CHILD,
+          clientRequestId: id,
+          input: [{ type: "text", text: "hello", mentions: [] }],
+          options: { ...(options as object) },
+        },
+      }) as never;
+    it("shows the model and thinking level the subagent session runs, whatever the parent runs", async () => {
+      const { bridge, synced } = fakeBridge("done");
+      await attachChildThread(bridge, start("thr_m1"));
+      expect(synced).toEqual([{ thread: "thr_m1", model: KID, level: "medium" }]);
+      await releaseChildThreads(bridge);
+    });
+    it("follows the session when it replies from another model, and says nothing while the model is the same", async () => {
+      const { bridge, synced, event } = fakeBridge("running");
+      await attachChildThread(bridge, start("thr_m2"));
+      const reply = (provider: string, model: string, n: number) => {
+        event(n, { type: "message_start", message: { role: "assistant", content: [] } });
+        event(n, {
+          type: "message_end",
+          message: { role: "assistant", provider, model, content: [{ type: "text", text: "hi" }], stopReason: "stop" },
+        });
+      };
+      event(5, { type: "agent_start" });
+      reply("anthropic", "claude-haiku-5-5", 6);
+      expect(synced).toHaveLength(1);
+      reply("anthropic", "claude-fable-5-2", 7);
+      expect(synced.at(-1)).toMatchObject({
+        thread: "thr_m2",
+        model: JSON.stringify(["anthropic", "claude-fable-5-2"]),
+      });
+      await releaseChildThreads(bridge);
+    });
+    it("keeps a model the user picked: a reply from the model the session had before is not a change, and the next turn with the pick changes nothing", async () => {
+      const { bridge, synced, event, commands } = fakeBridge("running");
+      await attachChildThread(bridge, start("thr_m4"));
+      await attachChildThread(bridge, {
+        id: 2,
+        method: "turn/start",
+        params: { threadId: "thr_m4", providerThreadId: CHILD, clientRequestId: "req-0", input: [], options },
+      } as never);
+      const opus = JSON.stringify(["anthropic", "claude-opus-4-1"]);
+      await attachChildThread(bridge, {
+        id: 3,
+        method: "turn/start",
+        params: {
+          threadId: "thr_m4",
+          providerThreadId: CHILD,
+          clientRequestId: "req-1",
+          input: [{ type: "text", text: "hi", mentions: [] }],
+          options: { model: opus },
+        },
+      } as never);
+      const reply = (model: string, n: number) => {
+        event(n, { type: "message_start", message: { role: "assistant", content: [] } });
+        event(n, {
+          type: "message_end",
+          message: { role: "assistant", provider: "anthropic", model, content: [], stopReason: "stop" },
+        });
+      };
+      event(5, { type: "agent_start" });
+      const before = synced.length;
+      // a message that was already queued is answered by the model the session had: not a change
+      reply("claude-haiku-5-5", 6);
+      expect(synced).toHaveLength(before);
+      // the session then answers from the picked model: the picker already shows it
+      reply("claude-opus-4-1", 7);
+      expect(synced).toHaveLength(before);
+      commands.length = 0;
+      await attachChildThread(bridge, {
+        id: 4,
+        method: "turn/start",
+        params: {
+          threadId: "thr_m4",
+          providerThreadId: CHILD,
+          clientRequestId: "req-2",
+          input: [{ type: "text", text: "again", mentions: [] }],
+          options: { model: opus },
+        },
+      } as never);
+      expect(commands.filter((c) => c.type === "set_model")).toEqual([]);
+      await releaseChildThreads(bridge);
+    });
+    it("applies a model or level chosen in the thread's selector to the subagent session, but not what bb sends with the spawn marker or an unchanged picker", async () => {
+      const { bridge, commands } = fakeBridge("done");
+      await attachChildThread(bridge, start("thr_m3"));
+      // the marker turn carries the parent's model: it must not change the subagent
+      await attachChildThread(
+        bridge,
+        pickerTurn("thr_m3", "req-0", { model: JSON.stringify(["anthropic", "claude-opus-4-1"]) }),
+      );
+      expect(commands.filter((c) => c.type === "set_model")).toEqual([]);
+      commands.length = 0;
+      await attachChildThread(bridge, pickerTurn("thr_m3", "req-1", { model: KID, reasoningLevel: "medium" }));
+      expect(commands.filter((c) => c.type === "set_model" || c.type === "set_thinking_level")).toEqual([]);
+      const chosen = JSON.stringify(["anthropic", "claude-opus-4-1"]);
+      await attachChildThread(bridge, pickerTurn("thr_m3", "req-2", { model: chosen, reasoningLevel: "high" }));
+      expect(commands.filter((c) => c.type === "set_model" || c.type === "set_thinking_level")).toEqual([
+        { type: "set_model", activeSessionId: "act1", provider: "anthropic", modelId: "claude-opus-4-1" },
+        { type: "set_thinking_level", activeSessionId: "act1", level: "high" },
+      ]);
+      // the same choice again changes nothing
+      commands.length = 0;
+      await attachChildThread(bridge, pickerTurn("thr_m3", "req-3", { model: chosen, reasoningLevel: "high" }));
+      expect(commands.filter((c) => c.type === "set_model")).toEqual([]);
+      await releaseChildThreads(bridge);
+    });
   });
 });
