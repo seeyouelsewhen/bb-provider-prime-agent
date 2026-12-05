@@ -38,8 +38,6 @@ the plugin are in [docs/INSTALL.md](docs/INSTALL.md).
 - **A look inside the session:** the Info tab shows the system prompt, Prime's harness with Roll back, heartbeats and
   what each subagent cost.
 
-![Subagents work in their own threads. Review every change they make.](docs/screenshots/subagents.png)
-
 **Limits:** Prime runs with full access to the project folder, as in its terminal, so bb's approval modes and plan mode
 are not available for Prime threads.
 
