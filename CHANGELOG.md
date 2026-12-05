@@ -2,6 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.15] - 2026-12-05
+
+- Fix: a finished subagent's thread no longer stays "running" in bb when bb runs it in a different plugin process than
+  its parent.
+
 ## [0.2.14] - 2026-12-04
 
 - A subagent's thread shows the subagent's real model and thinking level in the model picker.

@@ -66,7 +66,7 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
             rlmChildId: "sub-1",
           };
         case "get_rlm_children":
-          return { children: [{ id: "sub-1", activeSessionId: "act1", status: childStatus }] };
+          return { children: [{ id: "sub-1", activeSessionId: "act1", status: record.status }] };
         case "get_connection_state":
           return { isCompacting: false };
         case "cancel_rlm_child":
@@ -107,8 +107,10 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
       });
   };
   const owed = { working: false };
+  const record = { status: childStatus };
   const live = { value: "live" as "live" | "gone" | "unknown" };
-  const bridge: BridgeInternals & { owed: { working: boolean }; live: typeof live } = {
+  const bridge: BridgeInternals & { owed: { working: boolean }; live: typeof live; record: { status: string } } = {
+    record,
     owed,
     live,
     working: () => owed.working,
@@ -119,6 +121,7 @@ function fakeBridge(childStatus: string, opts: { streaming?: boolean } = {}) {
     deltas: (_thread, d) => deltas.push(...d),
     forwardTool: async (call) => (forwarded.push(call), await gate.current, { content: "tool ran" }),
     dropToolCalls: () => {},
+    trackRoster: () => {},
     syncThreadModel: (thread, model, level) => void synced.push({ thread, model, level }),
   };
   return { bridge, commands, notices, deltas, event, rebinds, forwarded, gate, synced };
@@ -206,10 +209,10 @@ describe("child thread", () => {
     event(8, { type: "agent_start" });
     event(9, { type: "agent_end" });
     event(9, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
-    expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" });
+    await vi.waitFor(() => expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" }));
     bridge.owed.working = false;
     childRosterChanged(bridge);
-    expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" });
+    await vi.waitFor(() => expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" }));
     childRecordChanged(bridge, "sub-1", "done");
     expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary", providerTurnId: "waiting:9", status: "completed" });
   });
@@ -219,7 +222,7 @@ describe("child thread", () => {
     await attachChildThread(bridge, turn("thr_mid", "req-1", "[marker]"));
     event(11, { type: "agent_end" });
     event(11, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
-    expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:11" });
+    await vi.waitFor(() => expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:11" }));
   });
   it("a thread the parent's bridge drives (bb never opened it) shows the owing subagent as waiting, then is let go", async () => {
     const { bridge, deltas } = fakeBridge("running");
@@ -770,6 +773,67 @@ describe("bb tools in a subagent", () => {
       await attachChildThread(bridge, pickerTurn("thr_m3", "req-3", { model: chosen, reasoningLevel: "high" }));
       expect(commands.filter((c) => c.type === "set_model")).toEqual([]);
       await releaseChildThreads(bridge);
+    });
+  });
+
+  describe("a child thread served by a process that holds no parent session", () => {
+    // Nothing pushes the parent's record to such a process: the thread reads it when it decides.
+    it("does not start waiting again after a wake when the parent's record is done now (a stale 'running' kept such threads open for ever)", async () => {
+      const { bridge, deltas, event } = fakeBridge("running");
+      await attachChildThread(bridge, start("thr_np1"));
+      await attachChildThread(bridge, turn("thr_np1", "req-1", "[marker]"));
+      expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:7" });
+      // the subagent works again (a wake), then finishes; the parent's record settled meanwhile
+      event(8, { type: "agent_start" });
+      bridge.record.status = "done";
+      event(9, { type: "agent_end" });
+      event(9, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
+      await vi.waitFor(() => expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary" }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(deltas.filter((d) => d.kind === "turn.open").at(-1)).not.toEqual({
+        kind: "turn.open",
+        providerTurnId: "waiting:9",
+      });
+      expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary", status: "completed" });
+    });
+    it("ends its waiting turn when the roster says the subagent went idle and the record, read again, is done", async () => {
+      const { bridge, deltas } = fakeBridge("running");
+      bridge.owed.working = true;
+      await attachChildThread(bridge, start("thr_np2"));
+      await attachChildThread(bridge, turn("thr_np2", "req-1", "[marker]"));
+      childRosterChanged(bridge);
+      expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:7" });
+      bridge.owed.working = false;
+      bridge.record.status = "done";
+      childRosterChanged(bridge);
+      await vi.waitFor(() =>
+        expect(deltas.at(-1)).toMatchObject({
+          kind: "turn.boundary",
+          providerTurnId: "waiting:7",
+          status: "completed",
+        }),
+      );
+    });
+
+    it("ends its waiting turn on a later roster change when the record read running at the run's end and flipped a moment later (the subagent was already idle: no working-to-idle change)", async () => {
+      const { bridge, deltas, event } = fakeBridge("running");
+      await attachChildThread(bridge, start("thr_np3"));
+      await attachChildThread(bridge, turn("thr_np3", "req-1", "[marker]"));
+      event(8, { type: "agent_start" });
+      event(9, { type: "agent_end" });
+      event(9, { type: "session_action_update", actions: { queuedCount: 0, steering: [], followUps: [] } });
+      // the run ended and the record still says running: the thread waits again
+      await vi.waitFor(() => expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:9" }));
+      // the daemon flips the record; the roster changes for the parent (it wakes after the report)
+      bridge.record.status = "done";
+      childRosterChanged(bridge);
+      await vi.waitFor(() =>
+        expect(deltas.at(-1)).toMatchObject({
+          kind: "turn.boundary",
+          providerTurnId: "waiting:9",
+          status: "completed",
+        }),
+      );
     });
   });
 });

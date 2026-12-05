@@ -343,6 +343,10 @@ export class PrimeBridge {
     );
   }
 
+  trackRoster(): void {
+    this.feed.track();
+  }
+
   /** `bb prime rebind`: bb binds the thread to this process with a hidden message, which the child thread answers by itself. */
   rebind(thread: string): void {
     void this.bb(["prime", "rebind", thread]).catch((error: unknown) =>

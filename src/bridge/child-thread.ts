@@ -65,6 +65,8 @@ export interface BridgeInternals {
   }): Promise<BbResult>;
   /** Sets the model (bb's selector string) and thinking level the thread's picker shows. */
   syncThreadModel(thread: string, model: string, level: string | undefined): void;
+  /** Follows the daemon's roster (it is followed for the parent session otherwise): a child thread's waiting turn ends when the roster says its subagent is idle. */
+  trackRoster(): void;
   /** Ends the tool calls still waiting on `scope` (a thread that goes away). */
   dropToolCalls(scope: object, reason: string): void;
 }
@@ -109,6 +111,9 @@ interface ChildThread {
   /** The model of the session's latest reply (or at attach): the picker follows a CHANGE of it, never the reply itself, so a pick the user made stays. */
   replyModel?: string;
   skillsRead?: Promise<SkillInfo[]>;
+  refreshing?: Promise<void>;
+  /** A roster change arrived while the record was being read: read it once more. */
+  recheckAgain?: (childId: string) => boolean;
   edits: Map<string, number>;
   bbCalls: number;
   unsubscribe(): void;
@@ -234,6 +239,7 @@ async function attach(
   threads.set(thread, c);
   peers.add(peer);
   heldThreads.add(thread);
+  bridge.trackRoster();
   serveChildTools(bridge, c, tools);
   if (info.snapshot.state.model) c.replyModel = selectorOf(info.snapshot.state.model);
   showModel(bridge, c, info.snapshot.state.model ?? undefined, info.snapshot.state.thinkingLevel);
@@ -267,9 +273,42 @@ async function settleEnd(bridge: BridgeInternals, c: ChildThread, seq: number): 
 /** A run of its own (a wake, a message) ended while the subagent still owes its parent work: the thread goes back to waiting. */
 function rewait(bridge: BridgeInternals, c: ChildThread, seq: number): void {
   if (c.adapter.activeRun) return;
-  if (c.parked && !c.waiting && !c.pendingRun && (c.recordRunning || bridge.working(c.childId)))
-    startWaiting(bridge, c, seq);
-  else releaseSettledDriven();
+  if (!c.parked || c.waiting || c.pendingRun) return releaseSettledDriven();
+  // The parent's record is read now: this process may not hold the parent session, and then nothing pushes record changes to it.
+  void refreshRecord(bridge, c).then(() => {
+    if (c.adapter.activeRun || c.waiting || c.pendingRun || threads.get(c.thread) !== c) return;
+    if (c.parked && (c.recordRunning || bridge.working(c.childId))) startWaiting(bridge, c, seq);
+    else releaseSettledDriven();
+  });
+}
+
+/** Reads the record again and ends the waiting turn when it is done; changes that arrive meanwhile share one more read. */
+function recheck(c: ChildThread, working: (childId: string) => boolean): void {
+  if (c.refreshing) {
+    c.recheckAgain = working;
+    return;
+  }
+  void refreshRecord(c.bridge, c).then(() => {
+    if (c.waiting && c.parked && !c.recordRunning && !working(c.childId)) endWaiting(c.bridge, c, true);
+    else if (c.recheckAgain && c.waiting) {
+      const again = c.recheckAgain;
+      c.recheckAgain = undefined;
+      recheck(c, again);
+    }
+  });
+}
+
+/** What the parent's record says of this subagent, read from the daemon. A thread served by a process that does not hold the parent session is never told when the record changes. */
+function refreshRecord(bridge: BridgeInternals, c: ChildThread): Promise<void> {
+  c.refreshing ??= bridge.daemon
+    .request({ type: "get_rlm_children", activeSessionId: c.parent })
+    .then((reply) => {
+      const record = childList.parse(reply).children.find((k) => k.id === c.childId);
+      if (record) c.recordRunning = record.status === "running";
+    })
+    .catch(() => {})
+    .finally(() => (c.refreshing = undefined));
+  return c.refreshing;
 }
 
 function startWaiting(bridge: BridgeInternals, c: ChildThread, seq: number): void {
@@ -304,8 +343,13 @@ const peer: Peer = {
     releaseSettledDriven();
   },
   roster(working) {
-    for (const c of threads.values())
-      if (c.parked && !c.recordRunning && !working(c.childId)) endWaiting(c.bridge, c, true);
+    for (const c of threads.values()) {
+      if (!c.parked) continue;
+      if (!c.recordRunning && !working(c.childId)) endWaiting(c.bridge, c, true);
+      // Waiting, and the subagent is idle: the record may have settled a moment after the run ended, and a process without the parent is
+      // not told. Any roster change (the parent waking or going idle after the subagent reported is one) is the moment to read it again.
+      else if (c.waiting && !working(c.childId)) recheck(c, working);
+    }
     releaseSettledDriven();
   },
 };

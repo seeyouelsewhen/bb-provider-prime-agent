@@ -39,6 +39,10 @@ export class Projection<S extends FeedSession> {
     });
   }
 
+  /** Follows the daemon's roster (idempotent): a parent session needs it, and so does a child thread served by a process that holds no parent. */
+  track(): void {
+    this.tracking ??= this.agents.track(this.daemon).catch(() => undefined);
+  }
   /** The session's subagents that owe it work now (record running, or done while the roster still shows them working), with their durable session ids. */
   owing(s: S): { child: ChildSnapshot; sessionId: string }[] {
     const tracked = this.tracked.get(s.claim.bbThreadId);
