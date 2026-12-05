@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.18] - 2026-12-05
+
+- Close the bb turn when Prime finishes but goes idle without a final status update.
+
 ## [0.2.17] - 2026-12-05
 
 - Model and effort changes now apply on the first send after reconnecting to a Prime session.

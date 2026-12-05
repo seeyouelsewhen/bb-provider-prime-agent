@@ -1686,6 +1686,104 @@ describe("bridge conformance", () => {
     expect(types(fake)).toEqual([]);
   });
 
+  describe("the bounded idle wait for an ambiguous run end", () => {
+    const thread = "thr_stale_end";
+    const answer = (id: string, command: string, data: unknown) =>
+      fake.push({ id, type: "response", command, success: true, data });
+    const calls = (command: string) => fake.commands.filter((row) => row.command.type === command);
+    const request = async (command: string, index = 0) => {
+      await vi.waitFor(() => expect(calls(command).length).toBeGreaterThan(index));
+      return calls(command)[index]!;
+    };
+    const boundary = () => deltas(bridge.outbound).filter((d) => d.kind === "turn.boundary");
+    async function ending() {
+      await bridge.request("thread/start", start(thread));
+      await bridge.request("turn/start", turn(thread, "creq_aaaaaaaaab", "first"));
+      fake.push(frame("act-1", 1, { type: "agent_start" }));
+      await bridge.settled((d) => d.kind === "turn.open");
+      fake.commands.length = 0;
+      fake.noActionUpdate = true;
+      fake.mute.add("get_state");
+      fake.mute.add("wait_for_idle");
+      fake.push(frame("act-1", 2, { type: "agent_end" }));
+      answer((await request("get_state")).id, "get_state", { isStreaming: true });
+      const wait = await request("wait_for_idle");
+      expect(wait.command).toEqual({ type: "wait_for_idle", activeSessionId: "act-1", timeoutMs: 5000 });
+      return wait;
+    }
+
+    it("closes after a silent idle transition and makes the next input a new turn", async () => {
+      const wait = await ending();
+      expect(boundary()).toHaveLength(0);
+      answer(wait.id, "wait_for_idle", null);
+      answer((await request("get_state", 1)).id, "get_state", {
+        isStreaming: false,
+        sessionActions: { queuedCount: 0 },
+      });
+      await bridge.settled((d) => d.kind === "turn.boundary");
+      expect(boundary()).toHaveLength(1);
+      await bridge.request("turn/start", turn(thread, "creq_aaaaaaaaac", "next"));
+      await bridge.settled((d) => d.kind === "input.accepted" && d.clientRequestId === "creq_aaaaaaaaac");
+      expect(deltas(bridge.outbound)).toContainEqual({
+        kind: "input.accepted",
+        clientRequestId: "creq_aaaaaaaaac",
+        providerTurnId: "run:creq_aaaaaaaaac",
+      });
+    });
+
+    it.each(["steering", "followUps"])("does not close while %s remains queued after the wait", async (lane) => {
+      const wait = await ending();
+      // Another state update cannot create a second waiter for the same ending.
+      fake.push(frame("act-1", 3, { type: "session_action_update", actions: { queuedCount: 1 } }));
+      answer((await request("get_state", 1)).id, "get_state", {
+        isStreaming: false,
+        sessionActions: { queuedCount: 1 },
+      });
+      answer(wait.id, "wait_for_idle", null);
+      answer((await request("get_state", 2)).id, "get_state", { isStreaming: false, sessionActions: { [lane]: [{}] } });
+      // A steer is still accepted into the original turn, proving it did not close.
+      const reply = await bridge.request(
+        "turn/steer",
+        turn(thread, "creq_aaaaaaaaac", "next", { expectedTurnId: "run:creq_aaaaaaaaab" }),
+      );
+      expect(reply.result).toEqual({ threadId: thread });
+      expect(boundary()).toHaveLength(0);
+      expect(calls("wait_for_idle")).toHaveLength(1);
+    });
+
+    it("ignores a previous wait even if a continuation ends under the same run handle", async () => {
+      const first = await ending();
+      fake.push(frame("act-1", 3, { type: "agent_start" }));
+      fake.push(frame("act-1", 4, { type: "agent_end" }));
+      answer((await request("get_state", 1)).id, "get_state", { isStreaming: true });
+      const second = await request("wait_for_idle", 1);
+      answer(first.id, "wait_for_idle", null);
+      await bridge.request("provider/health", {});
+      expect(calls("get_state")).toHaveLength(2);
+      expect(boundary()).toHaveLength(0);
+      answer(second.id, "wait_for_idle", null);
+      answer((await request("get_state", 2)).id, "get_state", { isStreaming: false });
+      await bridge.settled((d) => d.kind === "turn.boundary");
+    });
+
+    it.each(["timeout", "detach"])("does not publish an idle boundary after %s", async (reason) => {
+      const wait = await ending();
+      if (reason === "detach") {
+        await bridge.request("thread/stop", {
+          threadId: thread,
+          providerThreadId: SESSION,
+          intent: "release",
+          activeTurnId: null,
+        });
+      }
+      answer(wait.id, "wait_for_idle", reason === "timeout" ? { timedOut: true } : null);
+      await bridge.request("provider/health", {});
+      expect(boundary()).toHaveLength(0);
+      expect(calls("get_state")).toHaveLength(1);
+      expect(calls("wait_for_idle")).toHaveLength(1);
+    });
+  });
+
   it("a steer the daemon takes by ending the run and starting the next at once stays inside one bb turn", async () => {
     await bridge.request("thread/start", start("thr_steer"));
     const msg = (n: number, role: string, text: string) =>

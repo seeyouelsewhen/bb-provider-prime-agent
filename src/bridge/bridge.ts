@@ -393,13 +393,35 @@ export class PrimeBridge {
   private readonly feed: Projection<Session>;
   private readonly slices = new SliceChanges();
 
-  /** A run held at `agent_end` ends when the daemon says nothing is running or queued: the reply to `get_state`, the event that stands in for a clock. */
+  /** One bounded daemon wait per held end, even if more session events call settleEnd. */
+  private readonly idleWaits = new WeakMap<Stream, number>();
+
   private async settleEnd(s: Session, stream: Stream): Promise<void> {
-    const state = await this.daemon
-      .request({ type: "get_state", activeSessionId: stream.activeId })
-      .catch(() => undefined);
-    if (stream.adapter.pendingEnd && !stream.adapter.holdEnd && stateIsIdle(state, stream.adapter.endedByAbort))
-      this.emit(s, stream, stream.adapter.flushEnd());
+    const { adapter, activeId } = stream;
+    const { activeRun, heldEndId } = adapter;
+    const current = () =>
+      this.sessions.get(s.claim.bbThreadId) === s &&
+      (stream === s || s.children.get(activeId) === stream) &&
+      stream.activeId === activeId &&
+      adapter.activeRun === activeRun &&
+      adapter.heldEndId === heldEndId &&
+      adapter.pendingEnd &&
+      !adapter.holdEnd;
+    if (!current()) return;
+    const read = () => this.daemon.request({ type: "get_state", activeSessionId: activeId }).catch(() => undefined);
+    let state = await read();
+    if (!current() || !state) return;
+    if (!stateIsIdle(state, adapter.endedByAbort)) {
+      if (this.idleWaits.get(stream) === heldEndId) return;
+      this.idleWaits.set(stream, heldEndId);
+      const result = await this.daemon
+        .request({ type: "wait_for_idle", activeSessionId: activeId, timeoutMs: 5000 })
+        .catch(() => ({ timedOut: true }));
+      if (!current() || (result as { timedOut?: boolean } | undefined)?.timedOut) return;
+      state = await read();
+      if (!current() || !state || !stateIsIdle(state, adapter.endedByAbort)) return;
+    }
+    this.emit(s, stream, adapter.flushEnd());
   }
 
   /** A worker replacement rebinds the session; a closed worker loses it (and a closed child's card). */

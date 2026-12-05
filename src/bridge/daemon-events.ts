@@ -435,6 +435,8 @@ export class DaemonEventAdapter {
    * the next `agent_start` continues the run, an update with nothing following ends it, and any other event ends it too.
    */
   pendingEnd = false;
+  /** Identifies the held end even when a continuation reuses the same run handle. */
+  heldEndId = 0;
   private endStatus: RunStatus = "completed";
   /** The held run was ended by an abort: the daemon suspends its queue then, so queued input does not mean a run follows. */
   get endedByAbort(): boolean {
@@ -638,6 +640,7 @@ export class DaemonEventAdapter {
         // The daemon ends a run to take a steer and starts the next at once: bb keeps it one turn when the next one follows within a moment.
         if ((this.holdForeignStart || this.holdRunEnd) && status !== "failed") {
           this.pendingEnd = true;
+          this.heldEndId++;
           this.endStatus = status;
           return out;
         }
