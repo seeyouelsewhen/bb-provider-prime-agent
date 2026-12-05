@@ -10,7 +10,7 @@ Start a thread, pick Prime Agent, and let it work in your repository from bb. Th
 
 ## How it works
 
-The plugin talks to the Prime Agent already on the host and changes nothing in it; Prime keeps its own sign-in, models and billing. Prime runs with full access to the working folder, as in its terminal, so bb's approval modes and plan mode are not offered.
+The plugin connects to Prime Agent already running on the host. Prime keeps its own sign-in, models and billing. Prime runs with full access to the working folder, as in its terminal, so bb's approval modes and plan mode are not offered.
 
 ## Requirements
 

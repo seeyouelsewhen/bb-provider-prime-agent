@@ -14,6 +14,12 @@
 | The Install button in bb shows a warning triangle                       | Hover it. Usually another copy of the plugin is installed, for example from a folder: remove that one first.   |
 | After Stop, a session you started in the terminal stops updating in bb  | bb lets go of the thread after Stop. Send a message from bb to follow the session again.                       |
 
+## Model and effort
+
+The composer picker applies when you send a message, not when you click the picker. This also applies to threads
+opened from an existing Prime session and to subagent threads. If a message is queued, the change applies when that
+message runs. For existing Prime sessions, use plugin v0.2.17 or newer.
+
 bb's logs are in `~/.bb/logs/`. Prime's errors name their log file under `~/.prime/agent/logs/`.
 
 ## Report a problem

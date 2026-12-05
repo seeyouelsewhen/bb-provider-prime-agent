@@ -74,8 +74,8 @@ bb plugin update provider-prime
 prime-agent update                  # Prime Agent updates itself
 ```
 
-Newer Prime Agent versions work. A thread on a version newer than the one the plugin was tested with shows one short
-notice. See [COMPATIBILITY.md](COMPATIBILITY.md).
+After a plugin update, running work stays on the old build until it goes idle. Changes to the update mechanism itself
+may require starting a new bb bridge process. See [COMPATIBILITY.md](COMPATIBILITY.md) for Prime Agent versions.
 
 ## Uninstall
 

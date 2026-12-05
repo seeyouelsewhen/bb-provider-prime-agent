@@ -5,8 +5,9 @@
 | 0.2.1+ | 0.51+ | 0.10.7 or newer (tested with 0.10.7) |
 | 0.1.x  | 0.51+ | 0.10.7 only                          |
 
-- **Newer Prime Agent:** works. Each thread shows one short notice that the version is newer than the tested one.
-- **A feature Prime no longer offers** turns off instead of breaking the thread.
+- **Newer Prime Agent:** accepted if it still exposes the required daemon commands. A newer daemon schema triggers a
+  short notice; compatibility is not guaranteed for every release.
+- **A missing optional daemon command** disables the feature that needs it.
 - **Older Prime Agent, or one without a command the plugin needs:** bb says so and names what is missing.
 - **Skill rows** rely on a private part of Prime's Python kernel. If a Prime release changes it, the
   [skill rows](SKILL-ROWS.md) disappear and everything else keeps working.

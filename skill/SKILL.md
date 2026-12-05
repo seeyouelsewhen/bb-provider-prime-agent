@@ -6,7 +6,8 @@ disable-model-invocation: true
 
 # bb
 
-Only available in sessions started from a bb thread; elsewhere every call raises `RuntimeError`.
+Available in Prime sessions connected to a bb thread, including connected subagent threads. Outside bb, calls raise
+`RuntimeError`. Subagents can use bb tools, but must ask their parent rather than call `ask_user` or `ask_form`.
 
     answer = await bb.ask_user("Deploy to prod?", options=["yes", "no"])
     print(answer)
@@ -15,6 +16,10 @@ Only available in sessions started from a bb thread; elsewhere every call raises
     await bb.notify("halfway through the migration")
 
 - `ask_user(question, options=None, allow_free_text=True)` shows bb's question form and blocks until the user answers; returns the selected options joined with ", ", else the free text. At most 4 options. Keep option labels short (1-4 words) and put details in the description: the label is the value the user gives.
+- `ask_form(questions)` asks several questions in one card and returns a dict keyed by question ID. Each question
+  needs `id` and `prompt`; it can also set `header`, `options`, `multi`, `required` and `free_text`.
+- `plan(steps)` updates the bb plan panel. Send the full list each time; each step is a string or
+  `{"step": "…", "status": "pending" | "active" | "completed" | "failed"}`.
 - `tools()` returns the bb tools of this thread as `[{"name", "description", "inputSchema"}]`.
 - `call(name, args)` runs a bb tool and returns its text result; a failed call raises `RuntimeError` with the tool's message.
 - `notify(text)` shows a progress line on the running cell in the bb transcript.

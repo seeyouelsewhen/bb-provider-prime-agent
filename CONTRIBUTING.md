@@ -32,7 +32,8 @@ bb plugin dev .               # rebuild and reload on every change
 bb plugin logs provider-prime
 ```
 
-Threads that already exist keep the old bridge process, so test a bridge change on a new thread.
+The bridge moves threads to the new build when they go idle. Use a new thread for an immediate smoke test, and an
+existing thread to test the handoff itself. Changes to the handoff code require a fresh bridge process.
 
 ## Pull requests
 

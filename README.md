@@ -32,7 +32,7 @@ the plugin are in [docs/INSTALL.md](docs/INSTALL.md).
 - **Subagents you can follow and steer:** a progress card on the parent thread and a thread of its own for each
   subagent. Message it, stop its turn, or cancel it.
 - **All your Prime sessions in one place:** the Prime sessions page lists every session on the machine, including the
-  ones you started in the terminal, and opens any of them in bb. Archiving that thread never stops the session.
+  ones you started in the terminal, and opens them in bb. Archiving a thread opened from an existing Prime session does not stop that session.
 - **The thread tools you know:** checkpoint forks, message edits, compaction, goals, background tasks with Stop, and
   `!cmd` shell commands, with Prime's own models and reasoning levels.
 - **A look inside the session:** the Info tab shows the system prompt, Prime's harness with Roll back, heartbeats and

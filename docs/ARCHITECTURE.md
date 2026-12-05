@@ -69,17 +69,20 @@ the message window for it, which made busy threads flicker. Only the quota notic
   older daemon is refused with a clear message. A newer one runs, with one notice per session. A command the daemon no
   longer knows turns off only its feature (`DaemonClient.unsupported`); a missing core command (`CORE_COMMANDS` in
   `src/bridge/daemon-client.ts`) is refused by name. Unknown events are ignored.
-- **bb only owns what bb started.** A thread opened on a session another client runs never renames, re-models, unloads
-  or kills that session. Archive and delete only detach; Stop aborts the current turn.
+- **bb only owns what bb started.** Attaching to an existing Prime session preserves its model and effort.
+  A message you send from bb can apply the model and effort selected there. Archive and delete only detach;
+  Stop interrupts the current turn.
 - **A subagent stays its parent's.** Its thread only attaches: it never creates, renames or kills the subagent's
   session. Messages from the thread reach the subagent as the owner's (a steer while it runs, a follow-up when it is
-  idle), and Stop interrupts its current turn. Only **Cancel subagent** (thread menu or sessions page) cancels it;
+  idle). The subagent's picker shows its model and effort; your selection applies when you send it a message.
+  Stop interrupts its current turn. Only **Cancel subagent** (thread menu or sessions page) cancels it;
   archive, delete and restarts only let go of the thread.
 - **Hidden forks are not sessions of their own.** A Prime thread that bb or another plugin forks to work aside (bb's
   side chat, for example) is left off the sessions page, and its Prime worker is unloaded when the fork is archived or
   deleted.
 - **A plugin update never interrupts work.** `src/bridge/shim.ts` loads a newer build beside the running one and moves
-  each thread to it at that thread's own idle moment: no run, bb call, question or busy subagent in flight.
+  a thread when it has no run, bb call, pending question or busy driven subagent. Changes to the shim itself need a
+  fresh bridge process.
 - **The plugin stores very little:** one record per thread (which bb thread belongs to which session file; removed when bb deletes the thread, and checked again when the server starts), images from
   tool results, and the `bb` module's files. Everything else is read from the daemon or Prime's session files.
 - **Mirrored rules drift silently.** `levelsFor` and `tiersFor` in `src/bridge/bridge.ts` copy the daemon's rules for
@@ -91,8 +94,8 @@ the message window for it, which made busy threads flicker. Only the quota notic
 mentions it instead. When a thread starts, the bridge writes `~/.agents/skills/bb/sessions/<sessionId>.json` with the
 path of a per-bridge Unix socket. The module finds that file through `RLM_SESSION_ID` and sends one JSON line per call
 (`tools`, `call`, `ask_user`, `notify`, plus automatic `stream` and `diff`). Subagent threads serve the
-module too, on their own socket, so a subagent's tool rows land in its own thread; there `ask_user` refuses and tells the
-subagent to ask its parent. Outside a bb thread every call raises `RuntimeError`.
+module too, on their own socket, so a subagent's tool rows land in its own thread; there `ask_user` and `ask_form`
+refuse and tell the subagent to ask its parent. Outside a bb thread every call raises `RuntimeError`.
 
 ## Limits, and whose they are
 
@@ -110,6 +113,6 @@ subagent to ask its parent. Outside a bb thread every call raises `RuntimeError`
 
 `tests/bridge.conformance.test.ts` drives the bridge against a fake daemon. `tests/replay.test.ts` replays recorded
 daemon streams (`tests/fixtures/*.jsonl`) through the adapter and translator. `scripts/*-live.ts` record new streams from
-a real daemon; see [CONTRIBUTING](../CONTRIBUTING.md). `npm run compat` (`scripts/compat.sh`) installs Prime Agent from a release
-channel, starts its daemon without signing in and runs `tests/compat/` against it; the Compatibility workflow does this
+a real daemon; see [CONTRIBUTING](../CONTRIBUTING.md). `scripts/compat.sh` installs Prime Agent from a release
+channel, starts its daemon without signing in and invokes `npm run compat` to run `tests/compat/` against it; the Compatibility workflow does this
 every week for the stable and beta channels and opens or updates an issue when it fails.

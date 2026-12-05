@@ -13,7 +13,9 @@ issue. Include the plugin, bb and Prime Agent versions and the steps to reproduc
   Prime's default path in the temp folder). Anyone who can open that socket can already drive Prime.
 - **Prime's sign-in, for usage only.** To show your account limits, the plugin reads the tokens in Prime's `auth.json`
   and sends them only to `api.anthropic.com` and `chatgpt.com`.
-- **Sessions from other clients.** Open in bb attaches to sessions you started elsewhere. It never stops, renames or
-  changes them; the Stop button stops only the current turn.
+- **Sessions from other clients.** Attaching with Open in bb does not change a session you started elsewhere.
+  On your next message, bb can apply the model and effort you selected. Stop can interrupt the current turn; archiving
+  or deleting the bb thread does not end the Prime session.
 - **Files it writes.** `~/.agents/skills/bb` (the `bb` Python module and one small file per session) and its own data
-  folder inside bb (which thread belongs to which session, and images from tool results).
+  folder inside bb (which thread belongs to which session, and images from tool results). Skill arguments and result
+  previews can appear in the bb timeline; avoid putting secrets in them.

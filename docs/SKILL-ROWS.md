@@ -1,10 +1,11 @@
 # Skill rows
 
 When Prime runs a function of one of your Python skills, the thread shows one row for that call: the skill's name and
-its first argument, for example `Weather · Paris`. The result is shown below it, indented, and never rewritten.
+its first argument, for example `Weather · Paris`. A generic row can show a shortened result preview; some native
+rows, including **Searched the web**, do not show the result.
 
-Every call that really runs gets its own row: calls in parallel (`asyncio.gather`), calls in a loop, and a skill that
-calls another skill. This works in subagent threads too. A cell that did nothing but call skills is hidden, so only the
+Each outermost call gets its own row, including parallel calls (`asyncio.gather`) and calls in a loop. Nested skill
+calls do not get separate rows. This works in subagent threads too. A cell that did nothing but call skills is hidden, so only the
 skill rows show; a cell that also printed something keeps its own row.
 
 Skills that come with Prime Agent are left out: they already have rows of their own.
@@ -37,7 +38,8 @@ Any other `bb-row` value is ignored and the call keeps the plain row. Only the f
 
 ## How it works
 
-The plugin's `bb` module in Prime's Python kernel wraps the public functions of your skills and reports each call to the
-plugin as it starts and ends. Skill rows can never break a cell: if anything goes wrong, you only lose the rows. The
+The plugin's `bb` module wraps public functions in a skill's own Python module, not other modules that share its
+name. It reports the start and end of each outermost call, with argument and result previews. Avoid passing secrets
+through skill calls that are shown in bb. Skill rows can never break a cell: if anything goes wrong, you only lose the rows. The
 module hooks a private part of Prime's kernel to do this; if a Prime release changes that part, skill rows disappear and
 everything else keeps working.
