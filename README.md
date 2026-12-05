@@ -3,7 +3,9 @@
 Run [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) in [bb](https://getbb.app): its messages, Python
 cells, file changes and subagents in your bb threads, and every Prime session on your machine one click away.
 
-![Hand Prime a task in bb: it fixes the bug, charts the data and delegates the rest.](docs/screenshots/thread.png)
+[![Prime Agent for bb demo preview](docs/screenshots/thread.png)](https://github.com/seeyouelsewhen/bb-provider-prime-agent/releases/download/v0.2.16/prime-agent-for-bb-demo.mp4)
+
+[Watch the 19-second demo](https://github.com/seeyouelsewhen/bb-provider-prime-agent/releases/download/v0.2.16/prime-agent-for-bb-demo.mp4)
 
 > Unofficial community plugin. It is not made or endorsed by Prime Intellect or by the bb team.
 
