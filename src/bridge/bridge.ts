@@ -1235,10 +1235,15 @@ export class PrimeBridge {
     const prime = await readPrimeSettings();
     s.adapter.autoCompactPercent = prime.autoCompaction ? prime.compactionThresholdPercent : undefined;
     try {
-      // Attaching is passive for an adopted session; real turns can change the picker options.
-      if (s.claim.adopted)
-        s.applied = { model: options.model, level: options.reasoningLevel, tier: options.serviceTier };
-      else await this.applyOptions(s, options);
+      if (s.claim.adopted) {
+        // Attaching is passive. Prime's snapshot, not bb's requested picker options, records what is applied.
+        const { model, thinkingLevel, serviceTier } = snapshot.state;
+        s.applied = {
+          model: model ? JSON.stringify([model.provider, model.id]) : undefined,
+          level: thinkingLevel === undefined ? undefined : bbLevel(thinkingLevel),
+          tier: serviceTier ?? undefined,
+        };
+      } else await this.applyOptions(s, options);
     } catch (e) {
       await this.release(s);
       throw e;

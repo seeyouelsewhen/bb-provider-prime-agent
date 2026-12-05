@@ -2,6 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.17] - 2026-12-05
+
+- Model and effort changes now apply on the first send after reconnecting to a Prime session.
+- An idle thread no longer misses a plugin update when another thread is reconnecting.
+
 ## [0.2.16] - 2026-12-05
 
 - Model changes in bb take effect on your next message, including threads opened from existing Prime sessions.

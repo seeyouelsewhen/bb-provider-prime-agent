@@ -202,6 +202,8 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
             state: {
               isStreaming: fake.streaming,
               model: { provider: "anthropic", id: "claude-fable-5-1" },
+              thinkingLevel: "medium",
+              serviceTier: "default",
               contextUsage: { tokens: 1200, contextWindow: 200000 },
             },
             lastEventSequence: 0,
@@ -1338,7 +1340,7 @@ describe("bridge conformance", () => {
   });
 
   describe("the shim with the real bridge logic", () => {
-    const rig = () => {
+    const rig = (artifactHome?: string) => {
       const lines: Outbound[] = [];
       const make: LogicFactory = (host) =>
         createPrimeLogic(
@@ -1354,9 +1356,10 @@ describe("bridge conformance", () => {
         buildId: "old",
         write: (line) => lines.push(JSON.parse(line)),
         load: async () => ({ LOGIC_CONTRACT, createLogic: make }),
-        newest: () => announced,
+        ...(artifactHome ? {} : { newest: () => announced }),
       });
-      shim.start({ pluginId: "provider-prime", dataDir, tempDir: dataDir }, 3_600_000);
+      const shimData = artifactHome ? join(artifactHome, "plugins", "provider-prime", "bridge-data") : dataDir;
+      shim.start({ pluginId: "provider-prime", dataDir: shimData, tempDir: dataDir }, 3_600_000);
       let n = 0;
       const ask = async (method: string, params: unknown) => {
         const id = `shim${++n}`;
@@ -1383,6 +1386,30 @@ describe("bridge conformance", () => {
         true,
       );
       await shim.close();
+    });
+
+    it("an adopted thread reattaches on successive artifact installs without restarting the shim", async () => {
+      const home = join(dataDir, "scratch-home");
+      const artifacts = join(home, "plugin-host-artifacts", "provider-prime");
+      mkdirSync(artifacts, { recursive: true });
+      const { lines, shim, ask } = rig(home);
+      try {
+        await ask("initialize", init);
+        const marked = start("thr_adopt_reload");
+        marked.options.envVars = { ...marked.options.envVars, PRIME_RESUME_SESSION_PATH: fake.sessionFile };
+        expect((await ask("thread/start", marked)).result).toMatchObject({ providerThreadId: SESSION });
+        await ask("turn/start", turn("thr_adopt_reload", "creq_aaaaaaaaab", "[bb thread opened on Prime session]"));
+        const identities = () => lines.filter((m) => m.method === "thread/identity").length;
+        const before = identities();
+        for (const [i, id] of ["newer", "latest"].entries()) {
+          const build = join(artifacts, id);
+          mkdirSync(build);
+          writeFileSync(join(build, "host.mjs"), "// installed artifact");
+          await vi.waitFor(() => expect(identities()).toBe(before + i + 1));
+        }
+      } finally {
+        await shim.close();
+      }
     });
 
     it("tells a thread the new logic cannot attach again, after one retry, and keeps the others", async () => {
@@ -2168,13 +2195,15 @@ describe("bridge conformance", () => {
     expect((await claims.get("thr_legacy"))?.adopted).toBe(true);
   });
 
-  it("an adopted session keeps its options on attach but applies a new picker choice before prompting", async () => {
+  it("an adopted session keeps its options on attach but applies a picker choice differing from Prime even when it matches the attach options", async () => {
     fake.history = [
       { role: "user", content: "hi" },
       { role: "assistant", content: [{ type: "text", text: "x" }] },
     ];
     const marked = start("thr_adopted2");
     marked.options.envVars = { ...marked.options.envVars, PRIME_RESUME_SESSION_PATH: fake.sessionFile };
+    marked.options.model = JSON.stringify(["anthropic", "claude-haiku-4-5"]);
+    marked.options.reasoningLevel = "high";
     await bridge.request("thread/start", marked);
     await bridge.request("turn/start", turn("thr_adopted2", "creq_aaaaaaaaab", "[bb thread opened on Prime session]"));
     await bridge.settled((d) => JSON.stringify(d).includes("creq_baaaaaaaaa"));

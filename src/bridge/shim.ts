@@ -81,6 +81,7 @@ export class BridgeShim {
   private context?: StartContext;
   private swapping = false;
   private draining = false;
+  private drainAgain = false;
   private waiting: string[] = [];
   private watcher?: FSWatcher;
   private readonly load: NonNullable<ShimOptions["load"]>;
@@ -227,7 +228,10 @@ export class BridgeShim {
 
   /** Moves each idle thread of an older logic to the newest; an older logic with no thread left closes. */
   private async drain(): Promise<"busy" | "swapped"> {
-    if (this.draining) return "busy";
+    if (this.draining) {
+      this.drainAgain = true;
+      return "busy";
+    }
     this.draining = true;
     try {
       let remaining = 0;
@@ -251,6 +255,10 @@ export class BridgeShim {
       return this.busy(this.primary.buildId);
     } finally {
       this.draining = false;
+      const again = this.drainAgain;
+      this.drainAgain = false;
+      // A write can report an idle edge while this pass awaits another thread's restore.
+      if (again && this.entries.length > 1) queueMicrotask(() => void this.drain());
     }
   }
 

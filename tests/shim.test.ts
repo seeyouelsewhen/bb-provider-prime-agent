@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOGIC_CONTRACT, type BridgeLogic, type LogicFactory, type LogicState } from "../src/bridge/logic-contract.js";
 import { BridgeShim, newestBuild } from "../src/bridge/shim.js";
 
@@ -324,6 +324,34 @@ describe("the shim moves threads one at a time when the logic can", () => {
     expect(v1.closed).toBe(true);
     shim.handleLine(line({ method: "turn/start", params: { threadId: "b" } }));
     expect(v2.lines.map((l) => JSON.parse(l).method)).toEqual(["turn/start", "turn/start"]);
+  });
+
+  it("rechecks an idle edge reported while another thread is being restored", async () => {
+    const { shim, v1, v2, write1 } = perThread();
+    // The scan sees the long-lived thread busy, then waits for another thread to restore.
+    v1.served.set("long-lived", false);
+    v1.served.set("other", true);
+    let restoring!: () => void;
+    const started = new Promise<void>((resolve) => (restoring = resolve));
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => (resume = resolve));
+    const restore = v2.restore.bind(v2);
+    v2.restore = async (state) => {
+      if (state.threads.length) {
+        restoring();
+        await gate;
+      }
+      await restore(state);
+    };
+    announce("two");
+    const swap = shim.handover();
+    await started;
+    v1.served.set("long-lived", true);
+    write1(line({ method: "thread/delta" }));
+    resume();
+    await swap;
+    await vi.waitFor(() => expect(v2.served.has("long-lived")).toBe(true));
+    await shim.close();
   });
 
   it("sends a new thread to the newest logic and tags each logic's requests so the answers find their way back", async () => {
