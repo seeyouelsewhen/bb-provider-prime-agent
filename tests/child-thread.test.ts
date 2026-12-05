@@ -201,6 +201,24 @@ describe("child thread", () => {
     childRosterChanged(bridge);
     expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary", providerTurnId: "waiting:7", status: "completed" });
   });
+  it("closes a child turn after a busy end snapshot and silent daemon idle", async () => {
+    const { bridge, deltas, event } = fakeBridge("done");
+    await attachChildThread(bridge, start("thr_silent_end"));
+    await attachChildThread(bridge, turn("thr_silent_end", "req-1", "[marker]"));
+    let reads = 0;
+    const rpc = vi.spyOn(bridge.daemon, "request").mockImplementation(async ({ type }) => {
+      if (type === "get_state") return { isStreaming: ++reads === 1 };
+      return undefined;
+    });
+    event(8, { type: "agent_start" });
+    event(9, { type: "agent_end" });
+    await vi.waitFor(() => expect(deltas.at(-1)).toMatchObject({ kind: "turn.boundary", status: "completed" }));
+    expect(reads).toBe(2);
+    expect(rpc.mock.calls.filter(([cmd]) => cmd.type === "wait_for_idle")).toEqual([
+      [{ type: "wait_for_idle", activeSessionId: "act1", timeoutMs: 5000 }],
+    ]);
+    await releaseChildThreads(bridge);
+  });
   it("a wake of a parked subagent is its own run; the thread goes back to waiting after it while the roster still says working", async () => {
     const { bridge, deltas, event } = fakeBridge("running");
     bridge.owed.working = true;

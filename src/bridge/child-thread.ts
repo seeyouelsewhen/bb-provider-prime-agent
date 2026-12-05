@@ -15,7 +15,8 @@ import { debug } from "./debug.js";
 import { DaemonClient, DaemonError, log } from "./daemon-client.js";
 import { promptParts } from "./prompt-parts.js";
 import { stopBackgroundTask } from "./background-task.js";
-import { DaemonEventAdapter, stateIsIdle } from "./daemon-events.js";
+import { DaemonEventAdapter } from "./daemon-events.js";
+import { settleRun } from "./settle-run.js";
 import { attachInfo, childList, commandList } from "../daemon-schemas.js";
 import { skillsOf, type SkillInfo } from "../skill-meta.js";
 import { PrimeEventTranslator } from "../delta-translation.js";
@@ -279,10 +280,17 @@ function dropOwnMessages(c: ChildThread, events: PrimeEvent[]): PrimeEvent[] {
 
 /** A run held at `agent_end` ends when the daemon says nothing is running or queued (see DaemonEventAdapter.pendingEnd). */
 async function settleEnd(bridge: BridgeInternals, c: ChildThread, seq: number): Promise<void> {
-  const state = await bridge.daemon.request({ type: "get_state", activeSessionId: c.activeId }).catch(() => undefined);
-  if (!c.adapter.pendingEnd || !stateIsIdle(state, c.adapter.endedByAbort)) return;
-  emit(bridge, c, c.adapter.flushEnd());
-  rewait(bridge, c, seq);
+  const { activeId, adapter } = c;
+  await settleRun(
+    bridge.daemon,
+    activeId,
+    adapter,
+    () => threads.get(c.thread) === c && c.activeId === activeId,
+    () => {
+      emit(bridge, c, adapter.flushEnd());
+      rewait(bridge, c, seq);
+    },
+  );
 }
 
 /** A run of its own (a wake, a message) ended while the subagent still owes its parent work: the thread goes back to waiting. */

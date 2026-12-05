@@ -29,7 +29,8 @@ import type { Server as NetServer } from "node:net";
 import { debug } from "./debug.js";
 import { decodePrimeBridgeRequest, type Request, type ThreadRequest } from "./commands.js";
 import { DaemonClient, DaemonError, log, socketCandidates, type Frame, type SessionEvent } from "./daemon-client.js";
-import { DaemonEventAdapter, childEvent, isRefineWorker, stateIsIdle, userText } from "./daemon-events.js";
+import { DaemonEventAdapter, childEvent, isRefineWorker, userText } from "./daemon-events.js";
+import { settleRun } from "./settle-run.js";
 import { isNativeSkillPath, nativeSkillDirs } from "../native-roots.js";
 import { ClaimStore, type PrimeSessionClaim } from "./session-state.js";
 import {
@@ -393,35 +394,18 @@ export class PrimeBridge {
   private readonly feed: Projection<Session>;
   private readonly slices = new SliceChanges();
 
-  /** One bounded daemon wait per held end, even if more session events call settleEnd. */
-  private readonly idleWaits = new WeakMap<Stream, number>();
-
   private async settleEnd(s: Session, stream: Stream): Promise<void> {
     const { adapter, activeId } = stream;
-    const { activeRun, heldEndId } = adapter;
-    const current = () =>
-      this.sessions.get(s.claim.bbThreadId) === s &&
-      (stream === s || s.children.get(activeId) === stream) &&
-      stream.activeId === activeId &&
-      adapter.activeRun === activeRun &&
-      adapter.heldEndId === heldEndId &&
-      adapter.pendingEnd &&
-      !adapter.holdEnd;
-    if (!current()) return;
-    const read = () => this.daemon.request({ type: "get_state", activeSessionId: activeId }).catch(() => undefined);
-    let state = await read();
-    if (!current() || !state) return;
-    if (!stateIsIdle(state, adapter.endedByAbort)) {
-      if (this.idleWaits.get(stream) === heldEndId) return;
-      this.idleWaits.set(stream, heldEndId);
-      const result = await this.daemon
-        .request({ type: "wait_for_idle", activeSessionId: activeId, timeoutMs: 5000 })
-        .catch(() => ({ timedOut: true }));
-      if (!current() || (result as { timedOut?: boolean } | undefined)?.timedOut) return;
-      state = await read();
-      if (!current() || !state || !stateIsIdle(state, adapter.endedByAbort)) return;
-    }
-    this.emit(s, stream, adapter.flushEnd());
+    await settleRun(
+      this.daemon,
+      activeId,
+      adapter,
+      () =>
+        this.sessions.get(s.claim.bbThreadId) === s &&
+        (stream === s || s.children.get(activeId) === stream) &&
+        stream.activeId === activeId,
+      () => this.emit(s, stream, adapter.flushEnd()),
+    );
   }
 
   /** A worker replacement rebinds the session; a closed worker loses it (and a closed child's card). */

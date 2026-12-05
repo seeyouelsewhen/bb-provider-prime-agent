@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.20] - 2026-12-05
+
+- Let standalone subagent threads go idle when Prime finishes without a final status update.
+
 ## [0.2.19] - 2026-12-05
 
 - Finished background commands clear when a Python cell reads their result, even without a chat notice.
