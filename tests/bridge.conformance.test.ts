@@ -2168,7 +2168,7 @@ describe("bridge conformance", () => {
     expect((await claims.get("thr_legacy"))?.adopted).toBe(true);
   });
 
-  it("an adopted session ignores the picker's options on a prompt; a session bb created applies them", async () => {
+  it("an adopted session keeps its options on attach but applies a new picker choice before prompting", async () => {
     fake.history = [
       { role: "user", content: "hi" },
       { role: "assistant", content: [{ type: "text", text: "x" }] },
@@ -2179,14 +2179,18 @@ describe("bridge conformance", () => {
     await bridge.request("turn/start", turn("thr_adopted2", "creq_aaaaaaaaab", "[bb thread opened on Prime session]"));
     await bridge.settled((d) => JSON.stringify(d).includes("creq_baaaaaaaaa"));
     await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(types(fake)).not.toContain("set_model");
+    expect(types(fake)).not.toContain("set_thinking_level");
     fake.commands.length = 0;
     await bridge.request("turn/start", {
       ...turn("thr_adopted2", "creq_aaaaaaaaac", "next"),
       options: { ...options, model: JSON.stringify(["anthropic", "claude-haiku-4-5"]), reasoningLevel: "high" },
     });
-    expect(types(fake)).toContain("prompt");
-    expect(types(fake)).not.toContain("set_model");
-    expect(types(fake)).not.toContain("set_thinking_level");
+    expect(fake.commands.map(({ command }) => command)).toEqual([
+      { type: "set_model", activeSessionId: "act-1", provider: "anthropic", modelId: "claude-haiku-4-5" },
+      { type: "set_thinking_level", activeSessionId: "act-1", level: "high" },
+      expect.objectContaining({ type: "prompt", message: "next" }),
+    ]);
   });
 
   it("an adopted session that is working now shows its settled history before the run in progress, shows only the recent turns with a count of what is left out, and keeps its own model", async () => {

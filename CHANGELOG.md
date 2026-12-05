@@ -2,6 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.16] - 2026-12-05
+
+- Model changes in bb take effect on your next message, including threads opened from existing Prime sessions.
+- Messages you send to a subagent in bb arrive as user messages, not agent inbox notes.
+
 ## [0.2.15] - 2026-12-05
 
 - Fix: a finished subagent's thread no longer stays "running" in bb when bb runs it in a different plugin process than

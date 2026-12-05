@@ -719,7 +719,6 @@ export class PrimeBridge {
   }
 
   private async applyOptions(s: Session, options: BridgeExecutionOptions): Promise<void> {
-    if (s.claim.adopted) return;
     const { model, reasoningLevel: level, serviceTier: tier } = options;
     if (model && model !== s.applied.model) {
       const [provider, modelId] = modelSelector(model);
@@ -1236,10 +1235,10 @@ export class PrimeBridge {
     const prime = await readPrimeSettings();
     s.adapter.autoCompactPercent = prime.autoCompaction ? prime.compactionThresholdPercent : undefined;
     try {
-      // An adopted session keeps the model and thinking it runs with (bb's thread was opened with them); applyOptions leaves it alone.
+      // Attaching is passive for an adopted session; real turns can change the picker options.
       if (s.claim.adopted)
         s.applied = { model: options.model, level: options.reasoningLevel, tier: options.serviceTier };
-      await this.applyOptions(s, options);
+      else await this.applyOptions(s, options);
     } catch (e) {
       await this.release(s);
       throw e;

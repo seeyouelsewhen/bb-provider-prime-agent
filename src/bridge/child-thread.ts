@@ -110,6 +110,8 @@ interface ChildThread {
   shown?: { model: string; level?: string };
   /** The model of the session's latest reply (or at attach): the picker follows a CHANGE of it, never the reply itself, so a pick the user made stays. */
   replyModel?: string;
+  /** Texts the owner sent from this thread that the daemon has not yet reported back as user messages. */
+  sent: string[];
   skillsRead?: Promise<SkillInfo[]>;
   refreshing?: Promise<void>;
   /** A roster change arrived while the record was being read: read it once more. */
@@ -205,6 +207,7 @@ async function attach(
     adapter: Object.assign(new DaemonEventAdapter(), { holdRunEnd: true }),
     translator: new PrimeEventTranslator(undefined, bridge.imageDir),
     edits: new Map(),
+    sent: [],
     bbCalls: 0,
     unsubscribe: () => {},
   };
@@ -217,7 +220,7 @@ async function attach(
   const onEvent = bridge.daemon.onSessionEvent((frame) => {
     if (frame.activeSessionId !== c.activeId) return;
     if (c.waiting && frame.event.type === "agent_start") endWaiting(bridge, c);
-    emit(bridge, c, dropReportedDiffs(c.adapter.apply(frame), c.edits));
+    emit(bridge, c, dropOwnMessages(c, dropReportedDiffs(c.adapter.apply(frame), c.edits)));
     followReplies(bridge, c);
     if (c.adapter.pendingEnd) void settleEnd(bridge, c, frame.meta.sequence);
     if (c.adapter.activeRun) c.pendingRun = undefined;
@@ -260,6 +263,18 @@ async function attach(
   }
   log(`thread ${thread} attached to subagent ${c.childId} (${c.sessionId}) of ${c.parent}`);
   return { providerThreadId: c.sessionId, sessionRestorable: false };
+}
+
+const normalized = (text: string): string => text.replace(/\s+/g, " ").trim();
+/** The daemon's report of a message the owner sent from this thread is not shown again. */
+function dropOwnMessages(c: ChildThread, events: PrimeEvent[]): PrimeEvent[] {
+  return events.filter((e) => {
+    if (e.type !== "user.message") return true;
+    const own = c.sent.indexOf(normalized(e.text));
+    if (own === -1) return true;
+    c.sent.splice(own, 1);
+    return false;
+  });
 }
 
 /** A run held at `agent_end` ends when the daemon says nothing is running or queued (see DaemonEventAdapter.pendingEnd). */
@@ -442,20 +457,19 @@ async function turn(
   const runHandle = `run:${clientRequestId}`;
   const running = c.adapter.activeRun !== undefined;
   if (!running) c.adapter.expectRun(runHandle);
-  // The same path as `prime-agent send`: the subagent gets the message from the daemon client (the owner), not from its parent, and a running
-  // cell is not aborted. Images only travel with a prompt or steer command.
-  await bridge.daemon.request(
-    images.length
-      ? running
+  // A real user message, as in a top-level thread (a steer into a running session, else a prompt that queues behind work): the subagent sees
+  // the owner typing, not an agent message from some client id. The daemon reports it back as a user message, which is not shown again.
+  c.sent.push(normalized(text));
+  await bridge.daemon
+    .request(
+      running
         ? { type: "steer", activeSessionId: c.activeId, message: text, images }
-        : { type: "prompt", activeSessionId: c.activeId, message: text, images, streamingBehavior: "followUp" }
-      : {
-          type: "send_message",
-          targetActiveSessionId: c.activeId,
-          message: text,
-          deliveryMode: running ? "steer" : "follow_up",
-        },
-  );
+        : { type: "prompt", activeSessionId: c.activeId, message: text, images, streamingBehavior: "followUp" },
+    )
+    .catch((error: unknown) => {
+      c.sent.pop();
+      throw error;
+    });
   if (!running && !c.adapter.activeRun) {
     c.pendingRun = runHandle;
     emit(bridge, c, [{ type: "run.started", runHandle }]);

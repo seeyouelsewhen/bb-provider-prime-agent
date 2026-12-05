@@ -266,7 +266,7 @@ describe("child thread", () => {
   const openTurn = (deltas: ThreadDelta[]) =>
     (deltas.findLast((d) => d.kind === "turn.open") as { providerTurnId: string }).providerTurnId;
 
-  it("a message into a thread whose subagent is running steers it, as the daemon client (the owner), not as its parent, whatever the parent is doing", async () => {
+  it("a message into a thread whose subagent is running steers it as a user message (not an agent message from a client id), whatever the parent is doing", async () => {
     const { bridge, commands, deltas, event } = fakeBridge("running");
     await attachChildThread(bridge, start("thr_b"));
     await attachChildThread(bridge, turn("thr_b", "req-1", "[marker]"));
@@ -278,26 +278,22 @@ describe("child thread", () => {
     await expect(attachChildThread(bridge, steerRequest("thr_b", "req-3", "look at B", run))).resolves.toEqual({
       threadId: "thr_b",
     });
-    expect(commands.at(-1)).toEqual({
-      type: "send_message",
-      targetActiveSessionId: "act1",
-      message: "look at B",
-      deliveryMode: "steer",
-    });
+    expect(commands.at(-1)).toEqual({ type: "steer", activeSessionId: "act1", message: "look at B", images: [] });
     expect(deltas.at(-1)).toEqual({ kind: "input.accepted", clientRequestId: "req-3", providerTurnId: run });
   });
 
-  it("a message into an idle subagent is a follow-up from the owner; the turn it shows ends the waiting turn", async () => {
+  it("a message into an idle subagent is a user prompt; the turn it shows ends the waiting turn", async () => {
     const { bridge, commands, deltas } = fakeBridge("running");
     await attachChildThread(bridge, start("thr_c"));
     await attachChildThread(bridge, turn("thr_c", "req-1", "[marker]"));
     expect(deltas.at(-1)).toEqual({ kind: "turn.open", providerTurnId: "waiting:7" });
     await attachChildThread(bridge, turn("thr_c", "req-2", "hello"));
     expect(commands.at(-1)).toEqual({
-      type: "send_message",
-      targetActiveSessionId: "act1",
+      type: "prompt",
+      activeSessionId: "act1",
       message: "hello",
-      deliveryMode: "follow_up",
+      images: [],
+      streamingBehavior: "followUp",
     });
     expect(deltas.slice(-3)).toEqual([
       expect.objectContaining({ kind: "turn.boundary", providerTurnId: "waiting:7", status: "completed" }),
@@ -357,7 +353,7 @@ describe("child thread", () => {
     ).resolves.toEqual({ providerThreadId: CHILD, sessionRestorable: false });
     expect(deltas.map((d) => d.kind)).toEqual(["session.reset"]);
     await attachChildThread(bridge, turn("thr_d", "req-1", "hello"));
-    expect(commands.map((c) => c.type)).toEqual(["attach", "get_state", "get_session_stats", "attach", "send_message"]);
+    expect(commands.map((c) => c.type)).toEqual(["attach", "get_state", "get_session_stats", "attach", "prompt"]);
     expect(deltas.slice(1)).toEqual([
       { kind: "turn.open", providerTurnId: "run:req-1" },
       { kind: "input.accepted", clientRequestId: "req-1", providerTurnId: "run:req-1" },
@@ -835,5 +831,24 @@ describe("bb tools in a subagent", () => {
         }),
       );
     });
+  });
+
+  it("the daemon's report of the owner's message (a user message) is not shown a second time, once per message", async () => {
+    const { bridge, deltas, event } = fakeBridge("running");
+    await attachChildThread(bridge, start("thr_echo"));
+    await attachChildThread(bridge, turn("thr_echo", "req-1", "[marker]"));
+    event(8, { type: "agent_start" });
+    const run = (deltas.findLast((d) => d.kind === "turn.open") as { providerTurnId: string }).providerTurnId;
+    await attachChildThread(bridge, {
+      id: 5,
+      method: "turn/steer",
+      params: {
+        ...(turn("thr_echo", "req-2", "look  at\nB") as { params: object }).params,
+        expectedTurnId: run,
+      },
+    } as never);
+    const before = deltas.length;
+    event(9, { type: "message_start", message: { role: "user", content: [{ type: "text", text: "look at B" }] } });
+    expect(JSON.stringify(deltas.slice(before))).not.toContain("look at B");
   });
 });
