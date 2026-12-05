@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.21] - 2026-12-05
+
+- Refresh the marketplace screenshots for the thread and subagent views.
+
 ## [0.2.20] - 2026-12-05
 
 - Let standalone subagent threads go idle when Prime finishes without a final status update.
