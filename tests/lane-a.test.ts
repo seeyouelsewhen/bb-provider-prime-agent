@@ -171,6 +171,26 @@ describe("A2: kernel shells and parked cells are bb background tasks", () => {
     });
     expect(task).toHaveLength(2);
   });
+  it("shows bash-done before the first shell listing and ignores a late running snapshot", () => {
+    const adapter = new DaemonEventAdapter();
+    const translator = new PrimeEventTranslator();
+    adapter.apply(frame(1, { type: "agent_start" })).flatMap((event) => translator.translate(event));
+    const completion = adapter.apply(
+      custom(2, "async_bash_completion", "[bash-done pid:77 exit:0]\nfinished", {
+        pid: 77,
+        command: "sleep 1",
+        exitCode: 0,
+      }),
+    );
+    expect(completion).toContainEqual(
+      expect.objectContaining({ type: "notice", text: expect.stringContaining("finished") }),
+    );
+    const deltas = completion.flatMap((event) => translator.translate(event));
+    expect(deltas).toContainEqual(expect.objectContaining({ kind: "item.open" }));
+    const late = adapter.kernelShells([{ pid: 77, command: "sleep 1", status: "running" }]);
+    expect(late).toEqual([]);
+    expect(translator.backgroundOpen).toBe(0);
+  });
   it("an inbox notice that delivers the bash-done header closes the task too", () => {
     const { deltas } = shellRun([
       frame(4, { type: "agent_end" }),

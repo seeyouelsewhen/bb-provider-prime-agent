@@ -2,6 +2,11 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.19] - 2026-12-05
+
+- Finished background commands clear when a Python cell reads their result, even without a chat notice.
+- A late shell snapshot cannot bring a finished command back.
+
 ## [0.2.18] - 2026-12-05
 
 - Close the bb turn when Prime finishes but goes idle without a final status update.

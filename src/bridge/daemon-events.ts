@@ -210,6 +210,10 @@ export class DaemonEventAdapter {
   private summary = "";
   /** The kernel shells and parked cells reported to bb as background tasks, by task id, with their command. */
   private background = new Map<string, string>();
+  get hasRunningShell(): boolean {
+    for (const id of this.background.keys()) if (id.startsWith("shell:")) return true;
+    return false;
+  }
   private cellCode = new Map<string, string>();
   private parkedCells = new Map<string, string>();
   private name?: string;
@@ -862,9 +866,10 @@ export class DaemonEventAdapter {
       // The task's own row says it is done; a quiet notice adds nothing to a success.
       if (view.quiet && task.status === "completed" && (command !== undefined || this.closedTasks.has(task.taskId)))
         shown = false;
+      // A shell may finish before an in-flight list_kernel_bash reply reports it running.
+      if (command !== undefined || task.taskId.startsWith("shell:")) this.closedTasks.add(task.taskId);
       if (command === undefined) continue;
       this.background.delete(task.taskId);
-      this.closedTasks.add(task.taskId);
       out.push({
         type: "background.close",
         ...(runHandle ? { runHandle } : {}),

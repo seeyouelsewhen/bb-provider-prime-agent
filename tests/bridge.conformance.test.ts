@@ -105,6 +105,7 @@ interface Fake {
   stats?: Record<string, unknown>;
   /** list_kernel_bash and heartbeats_list answers. */
   shells: unknown[];
+  shellReads: number;
   heartbeats: unknown[];
   /** cron_list answers: heartbeats and schedules of the session. */
   crons: unknown[];
@@ -146,6 +147,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     noModels: false,
     forked: new Set(),
     shells: [],
+    shellReads: 0,
     heartbeats: [],
     crons: [],
     push: (frame) => {
@@ -215,6 +217,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
       case "roster_subscribe":
         return { roster: fake.roster };
       case "list_kernel_bash":
+        fake.shellReads++;
         return { activities: fake.shells };
       case "heartbeats_list":
         return { heartbeats: fake.heartbeats };
@@ -2387,6 +2390,54 @@ describe("bridge conformance", () => {
         .filter((d) => d.kind === "extension.state")
         .map((d) => d.extensionKind),
     ).toEqual(["bb/provider-commands"]);
+  });
+
+  it.each([true, false])("refreshes a consumed shell at cell close only when tracked (%s)", async (tracked) => {
+    const thread = "thr_consume";
+    if (tracked)
+      fake.shells = [{ id: "a1", pid: 321, command: "sleep 1", startedAt: "2026-12-03T10:00:00Z", status: "running" }];
+    await bridge.request("thread/start", start(thread));
+    await vi.waitFor(() => expect(fake.shellReads).toBe(1));
+    const rows = () => deltas(bridge.outbound, thread);
+    if (tracked) await bridge.settled((d) => d.kind === "item.open" && d.item.type === "backgroundTask");
+    await bridge.request("turn/start", turn(thread, "creq_aaaaaaaaab", "read the result"));
+    fake.push(frame("act-1", 1, { type: "agent_start" }));
+    fake.shells = [];
+    fake.push(
+      frame("act-1", 2, {
+        type: "tool_execution_start",
+        toolName: "python_repl",
+        toolCallId: "read",
+        args: { code: "print(h.poll().exit_code)" },
+      }),
+    );
+    fake.push(
+      frame("act-1", 3, {
+        type: "tool_execution_end",
+        toolName: "python_repl",
+        toolCallId: "read",
+        result: { content: [{ type: "text", text: "0" }], details: { stdout: "0", status: "ok" } },
+      }),
+    );
+    await bridge.settled((d) => d.kind === "item.close" && d.item.type === "tool");
+    if (tracked) {
+      await bridge.settled((d) => d.kind === "item.close" && d.item.type === "backgroundTask");
+      expect(fake.shellReads).toBe(2);
+      expect(rows().some((d) => d.kind === "turn.boundary")).toBe(false);
+    } else {
+      // A later shell-launch cell gives a known read on the same connection. The
+      // ordinary cell above must not have issued a read ahead of it.
+      fake.push(
+        frame("act-1", 4, {
+          type: "tool_execution_end",
+          toolName: "python_repl",
+          toolCallId: "launch",
+          result: { content: [], details: { bashCommands: { first: "sleep 1", count: 1, lines: 1 } } },
+        }),
+      );
+      await vi.waitFor(() => expect(fake.shellReads).toBeGreaterThan(1));
+      expect(fake.shellReads).toBe(2);
+    }
   });
 
   it("daemon_closing becomes a provider warning on every attached thread", async () => {

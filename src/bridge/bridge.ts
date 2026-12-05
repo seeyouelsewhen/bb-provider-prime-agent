@@ -1427,7 +1427,15 @@ export class PrimeBridge {
     this.emit(s, stream, events);
     if (stream.adapter.pendingEnd) void this.settleEnd(s, stream);
     if (stream === s) {
-      if (events.some((e) => (e.type === "tool.close" && e.details?.bashCommands) || e.type === "run.completed"))
+      // Consuming a shell result in a cell can suppress its bash-done notice.
+      if (
+        events.some(
+          (e) =>
+            e.type === "run.completed" ||
+            (e.type === "tool.close" &&
+              (e.details?.bashCommands || (e.name === "python_repl" && s.adapter.hasRunningShell))),
+        )
+      )
         void this.feed.pollShells(s);
       return;
     }
