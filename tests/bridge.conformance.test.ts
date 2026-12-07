@@ -78,6 +78,7 @@ interface Fake {
   commands: Command[];
   workers: number;
   rejectCreate: boolean;
+  rejectCatalog: boolean;
   /** set_model answers "Model not found": a thread/start with a model the daemon cannot use. */
   rejectModel: boolean;
   /** attach answers a session whose run is still going (bb restarted mid-turn). */
@@ -138,6 +139,7 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
     commands: [],
     workers: 0,
     rejectCreate: false,
+    rejectCatalog: false,
     rejectModel: false,
     streaming: false,
     mute: new Set(),
@@ -231,6 +233,9 @@ function fakeDaemon(hello: Record<string, unknown> = HELLO): Promise<Fake> {
         return { sessions: fake.listed };
       case "get_commands":
         return { commands: [...recorded("get_commands").commands.slice(0, 2), ...(fake.skillRows ?? [])] };
+      case "get_model_catalog":
+        if (fake.rejectCatalog) throw new Error("catalog refresh unavailable");
+        return { models: [], configuredProviders: [] };
       case "get_available_models":
         return fake.noModels ? { models: [] } : recorded("get_available_models");
       case "get_state":
@@ -1130,6 +1135,69 @@ describe("bridge conformance", () => {
     await bridge.request("model/list", { cwd: "/tmp" });
     expect(types(fake)).toEqual(["get_available_models", "get_state"]);
   });
+  it("refreshes on each model/list when the daemon advertises model_catalog", async () => {
+    daemon.close();
+    fake.close();
+    fake = await fakeDaemon({ ...HELLO, serverCapabilities: ["model_catalog"] });
+    daemon = new DaemonClient(fake.path);
+    bridge = bridgeUnderTest(daemon, dataDir);
+    await bridge.request("initialize", {
+      protocolVersion: 2,
+      client: { name: "bb", version: "0.51.0" },
+      grammarVersions: [3, 3],
+    });
+    const first = await bridge.request("model/list", { cwd: "/tmp" });
+    expect(first.result.models.length).toBeGreaterThan(0);
+    expect(types(fake)).toEqual(["create", "get_model_catalog", "get_available_models", "get_state"]);
+    fake.commands.length = 0;
+    await bridge.request("model/list", { cwd: "/tmp" });
+    expect(types(fake)).toEqual(["get_model_catalog", "get_available_models", "get_state"]);
+  });
+
+  it("continues with available models when an advertised refresh is unknown or fails", async () => {
+    daemon.close();
+    fake.close();
+    fake = await fakeDaemon({ ...HELLO, serverCapabilities: ["model_catalog"] });
+    daemon = new DaemonClient(fake.path);
+    bridge = bridgeUnderTest(daemon, dataDir);
+    await bridge.request("initialize", {
+      protocolVersion: 2,
+      client: { name: "bb", version: "0.51.0" },
+      grammarVersions: [3, 3],
+    });
+    fake.rejectCatalog = true;
+    expect((await bridge.request("model/list", { cwd: "/tmp" })).result.models.length).toBeGreaterThan(0);
+    fake.rejectCatalog = false;
+    fake.missing.add("get_model_catalog");
+    expect((await bridge.request("model/list", { cwd: "/tmp" })).result.models.length).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(daemon.unsupported.has("get_model_catalog")).toBe(true));
+    fake.commands.length = 0;
+    expect((await bridge.request("model/list", { cwd: "/tmp" })).result.models.length).toBeGreaterThan(0);
+    expect(types(fake)).toEqual(["get_available_models", "get_state"]);
+  });
+
+  it("does not wait for a stalled refresh and handles a later rejection", async () => {
+    daemon.close();
+    fake.close();
+    fake = await fakeDaemon({ ...HELLO, serverCapabilities: ["model_catalog"] });
+    daemon = new DaemonClient(fake.path);
+    bridge = bridgeUnderTest(daemon, dataDir);
+    await bridge.request("initialize", {
+      protocolVersion: 2,
+      client: { name: "bb", version: "0.51.0" },
+      grammarVersions: [3, 3],
+    });
+    fake.mute.add("get_model_catalog");
+    const result = await bridge.request("model/list", { cwd: "/tmp" });
+    expect(result.result.models.length).toBeGreaterThan(0);
+    const refresh = fake.commands.find((c) => c.command.type === "get_model_catalog")!;
+    expect(refresh).toBeDefined();
+    fake.push({ id: refresh.id, type: "response", command: "get_model_catalog", success: false, error: "refresh failed" });
+    await vi.waitFor(() => expect(vi.mocked(process.stderr.write)).toHaveBeenCalledWith(
+      expect.stringContaining("catalog refresh trigger failed"),
+    ));
+  });
+
   it("cleans up a fork whose tool registration fails while preserving the source", async () => {
     await bridge.request("thread/start", start("thr_fork_source"));
     fake.commands.length = 0;

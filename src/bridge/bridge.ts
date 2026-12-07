@@ -625,6 +625,11 @@ export class PrimeBridge {
     }
     if (request.method === "model/list") {
       const activeId = await this.catalogSession(request.params.cwd ?? process.cwd());
+      if (this.daemon.serverCapabilities.has("model_catalog") && !this.daemon.unsupported.has("get_model_catalog")) {
+        void this.daemon.request({ type: "get_model_catalog", activeSessionId: activeId }).catch((error) => {
+          log(`catalog refresh trigger failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
       const { models } = modelList.parse(
         await this.daemon.request({ type: "get_available_models", activeSessionId: activeId }),
       );

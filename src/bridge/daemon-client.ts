@@ -40,6 +40,7 @@ export const OPTIONAL_COMMANDS = [
   "get_connection_state",
   "get_context_tree",
   "get_mcp_connections",
+  "get_model_catalog",
   "get_rlm_children",
   "get_session_messages",
   "get_session_stats",
@@ -133,6 +134,7 @@ export class DaemonClient {
   }
   /** daemon_hello.schemaRevision (pa-types DAEMON_SCHEMA_REVISION): the shape of commands and events this daemon speaks. */
   schemaRevision: number | null = null;
+  serverCapabilities = new Set<string>();
   private sequence = 0;
   private pending = new Map<string, Pending>();
   private listeners = new Set<(event: SessionEvent) => void>();
@@ -195,8 +197,14 @@ export class DaemonClient {
               return;
             }
             this.clientId = frame.clientId;
+            this.unsupported.delete("get_model_catalog");
             this.appVersion = typeof frame.appVersion === "string" ? frame.appVersion : null;
             this.schemaRevision = typeof frame.schemaRevision === "number" ? frame.schemaRevision : null;
+            this.serverCapabilities = new Set(
+              Array.isArray(frame.serverCapabilities)
+                ? frame.serverCapabilities.filter((v): v is string => typeof v === "string")
+                : [],
+            );
             resolve();
             continue;
           }
