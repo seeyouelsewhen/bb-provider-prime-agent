@@ -27,11 +27,44 @@ def _target() -> dict:
     return json.loads(entry.read_text())
 
 
+def _endpoint(target: dict):
+    endpoint = target["socket"]
+    if endpoint.startswith("tcp:"):
+        _, host, port, token = endpoint.split(":", 3)
+        if host != "127.0.0.1":
+            raise ValueError("bb bridge must be on loopback")
+        return (host, int(port)), token
+    return endpoint, None
+
+
+def _message(target: dict, method: str, params: dict) -> bytes:
+    _, token = _endpoint(target)
+    request = {"method": method, "params": params}
+    prefix = (token + "\n").encode() if token is not None else b""
+    return prefix + json.dumps(request).encode() + b"\n"
+
+
+def _connect(target: dict):
+    address, token = _endpoint(target)
+    sock = socket.socket(socket.AF_INET if token is not None else socket.AF_UNIX)
+    sock.settimeout(5)
+    try:
+        sock.connect(address)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 async def _request(method: str, **params):
     target = _target()
-    reader, writer = await asyncio.open_unix_connection(target["socket"])
+    address, token = _endpoint(target)
+    if token is not None:
+        reader, writer = await asyncio.open_connection(*address)
+    else:
+        reader, writer = await asyncio.open_unix_connection(address)
     try:
-        writer.write(json.dumps({"method": method, "params": params}).encode() + b"\n")
+        writer.write(_message(target, method, params))
         await writer.drain()
         line = await reader.readline()
     finally:
@@ -140,10 +173,9 @@ class _StreamTee:
 
     def _send(self, request: dict) -> None:
         try:
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(5)
-                sock.connect(self._socket_path)
-                sock.sendall(json.dumps(request).encode() + b"\n")
+            target = {"socket": self._socket_path}
+            with _connect(target) as sock:
+                sock.sendall(_message(target, request["method"], request["params"]))
                 sock.recv(65536)
         except Exception:
             pass
@@ -196,10 +228,9 @@ def _send_events() -> None:
     while True:
         event = _EVENTS.get()
         try:
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(5)
-                sock.connect(_target()["socket"])
-                sock.sendall(json.dumps({"method": "skill_call", "params": event}).encode() + b"\n")
+            target = _target()
+            with _connect(target) as sock:
+                sock.sendall(_message(target, "skill_call", event))
                 sock.recv(65536)
         except Exception:
             pass
@@ -364,10 +395,10 @@ def _instrument_skills() -> None:
 
 
 def _call_sync(method: str, **params):
-    with socket.socket(socket.AF_UNIX) as sock:
+    target = _target()
+    with _connect(target) as sock:
         sock.settimeout(2)
-        sock.connect(_target()["socket"])
-        sock.sendall(json.dumps({"method": method, "params": params}).encode() + b"\n")
+        sock.sendall(_message(target, method, params))
         data = b""
         while not data.endswith(b"\n"):
             chunk = sock.recv(65536)

@@ -217,6 +217,7 @@ async function attach(
     carry.host = toolHost(bridge, c);
   }
   if (mode === "bind") c.snapshot = info.snapshot;
+  const wasHosted = hosted.has(thread);
   if (mode !== "drive") hosted.add(thread);
   const onEvent = bridge.daemon.onSessionEvent((frame) => {
     if (frame.activeSessionId !== c.activeId) return;
@@ -244,7 +245,13 @@ async function attach(
   peers.add(peer);
   heldThreads.add(thread);
   bridge.trackRoster();
-  serveChildTools(bridge, c, tools);
+  try {
+    await serveChildTools(bridge, c, tools);
+  } catch (error) {
+    if (!wasHosted) hosted.delete(thread);
+    await release(bridge, c).catch(() => {});
+    throw error;
+  }
   if (info.snapshot.state.model) c.replyModel = selectorOf(info.snapshot.state.model);
   showModel(bridge, c, info.snapshot.state.model ?? undefined, info.snapshot.state.thinkingLevel);
   bridge.notify("thread/identity", { threadId: thread, providerThreadId: c.sessionId, sessionRestorable: false });
@@ -662,7 +669,11 @@ function toolHost(bridge: BridgeInternals, c: ChildThread): ToolHost {
  * calls are served at once; without (the parent's bridge attached the thread itself) the first `tools` or `call` asks bb to bind it, once,
  * and waits for the tools. A subagent cannot ask the user: it asks its parent.
  */
-function serveChildTools(bridge: BridgeInternals, c: ChildThread, tools: DynamicTool[] | undefined): void {
+async function serveChildTools(
+  bridge: BridgeInternals,
+  c: ChildThread,
+  tools: DynamicTool[] | undefined,
+): Promise<void> {
   const forward = (call: { toolName: string; arguments: Record<string, unknown> }) =>
     bridge.forwardTool({ ...call, providerThreadId: c.sessionId, threadId: c.thread, scope: c });
   if (c.tools) {
@@ -717,9 +728,19 @@ function serveChildTools(bridge: BridgeInternals, c: ChildThread, tools: Dynamic
     skills: () => t.handlers.skills(),
     skillCall: (e) => t.handlers.skillCall(e),
   };
-  t.server = serveBb(bbSocketPath(c.thread), proxy, bind);
-  t.server.on("close", registerBbSession(c.sessionId, { socket: bbSocketPath(c.thread), threadId: c.thread }));
   c.tools = t;
+  await new Promise<void>((resolve, reject) => {
+    t.server = serveBb(bbSocketPath(c.thread), proxy, bind, (endpoint) => {
+      try {
+        t.server.on("close", registerBbSession(c.sessionId, { socket: endpoint, threadId: c.thread }));
+        resolve();
+      } catch (error) {
+        t.server.close();
+        reject(error);
+      }
+    });
+    t.server.once("error", reject);
+  });
 }
 
 /** Whether a subagent thread the parent's bridge drives is in the middle of a run or a bb call: the parent cannot move then, as the move lets those threads go. */

@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { rm } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import {
@@ -182,8 +182,6 @@ const health = (
     loginCommand: extra.loginCommand ?? null,
   },
 });
-const installed = () =>
-  (process.env.PATH ?? "").split(delimiter).some((dir) => dir && existsSync(join(dir, EXECUTABLE)));
 const schemaSupported = (revision: number | null) => revision !== null && revision >= SUPPORTED_DAEMON.minRevision;
 const unsupportedDaemon = (appVersion: string | null, revision: number | null) =>
   `prime-agent ${appVersion ?? "(unknown version)"} speaks daemon schema revision ${revision ?? "(none)"}; this plugin needs revision ${SUPPORTED_DAEMON.minRevision} or newer (prime-agent ${SUPPORTED_DAEMON.minimumAppVersion} or newer)`;
@@ -551,7 +549,7 @@ export class PrimeBridge {
               "unknown",
               `no prime-agent daemon socket at ${configured} (PRIME_AGENT_DAEMON_SOCKET); start that daemon`,
             )
-          : installed()
+          : (await resolveExecutablePath(EXECUTABLE)) !== null
             ? health(
                 "unknown",
                 "prime-agent daemon is not running; start Prime Agent once with `prime-agent` (and /login)",
@@ -609,7 +607,10 @@ export class PrimeBridge {
       if (request.params.action !== "update")
         return {
           available: false,
-          message: "install prime-agent with its installer: https://app.primeintellect.ai/prime-agent/install.sh",
+          message:
+            process.platform === "win32"
+              ? "Install prime-agent in PowerShell: irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex"
+              : "Install prime-agent with its installer: https://app.primeintellect.ai/prime-agent/install.sh",
         };
       const status = await this.installationStatus(false);
       return {
@@ -763,9 +764,11 @@ export class PrimeBridge {
       const tools = p.dynamicTools ?? [];
       const existing = await this.claims.get(thread);
       const fresh = request.method === "thread/start" && !existing;
+      let opened: Session | undefined;
       try {
         const { s, snapshot } = await this.openSession(request, tools);
-        this.serveTools(s, tools);
+        opened = s;
+        await this.serveTools(s, tools);
         await this.hydrateSession(s, p.options, snapshot);
         // bb starts a fresh provider thread for a thread whose context was cleared; a session another client runs keeps its history.
         if (request.method === "thread/start" && existing?.adopted)
@@ -773,13 +776,13 @@ export class PrimeBridge {
         s.launch = launchAgain(request, s.claim.providerThreadId);
         return { providerThreadId: s.claim.providerThreadId, sessionRestorable: true };
       } catch (error) {
-        // A thread that never started must not leave the empty session (and its worker) it created.
-        const claim = fresh ? await this.claims.get(thread) : undefined;
-        if (claim) {
-          const loaded = this.sessions.get(thread);
-          if (loaded) await this.release(loaded);
+        if (opened) await this.release(opened);
+        // A failed fresh start or fork must not leave the session it created.
+        const claim = fresh || request.method === "thread/fork" ? await this.claims.get(thread) : undefined;
+        if (claim && (fresh || claim.providerThreadId !== existing?.providerThreadId)) {
           await this.daemon.request({ type: "kill", activeSessionId: claim.providerThreadId }).catch(() => {});
-          await this.claims.delete(thread);
+          if (existing) await this.claims.save(existing);
+          else await this.claims.delete(thread);
         }
         throw error;
       }
@@ -1190,7 +1193,7 @@ export class PrimeBridge {
   }
 
   /** The kernel's `bb` module reaches this session over its socket, found through the registry file. */
-  private serveTools(s: Session, tools: DynamicTool[]): void {
+  private async serveTools(s: Session, tools: DynamicTool[]): Promise<void> {
     const thread = s.claim.bbThreadId;
     const host: ToolHost = {
       thread,
@@ -1213,27 +1216,40 @@ export class PrimeBridge {
         if (s.adapter.pendingEnd) void this.settleEnd(s, s);
       },
     };
-    s.tools = serveBb(
-      s.registry.socket,
-      bbHandlers(host, tools, {
-        forward: (call) =>
-          this.toolCalls.forwardToolCall({
-            ...call,
-            providerThreadId: s.claim.providerThreadId,
-            threadId: thread,
-            scope: s,
-          }),
-        ask: (payload) =>
-          this.interactions.request({
-            providerThreadId: s.claim.providerThreadId,
-            threadId: thread,
-            turnId: null,
-            payload,
-          }),
-      }),
-    );
-    s.unregister = registerBbSession(s.claim.providerThreadId, s.registry);
-    s.tools.on("close", () => s.unregister());
+    await new Promise<void>((resolve, reject) => {
+      s.tools = serveBb(
+        s.registry.socket,
+        bbHandlers(host, tools, {
+          forward: (call) =>
+            this.toolCalls.forwardToolCall({
+              ...call,
+              providerThreadId: s.claim.providerThreadId,
+              threadId: thread,
+              scope: s,
+            }),
+          ask: (payload) =>
+            this.interactions.request({
+              providerThreadId: s.claim.providerThreadId,
+              threadId: thread,
+              turnId: null,
+              payload,
+            }),
+        }),
+        undefined,
+        (endpoint) => {
+          s.registry.socket = endpoint;
+          try {
+            s.unregister = registerBbSession(s.claim.providerThreadId, s.registry);
+            resolve();
+          } catch (error) {
+            s.tools?.close();
+            reject(error);
+          }
+        },
+      );
+      s.tools.on("close", () => s.unregister());
+      s.tools.once("error", reject);
+    });
   }
 
   /** Apply bb's picker state, then render the attach snapshot, the running children and the slash commands. */

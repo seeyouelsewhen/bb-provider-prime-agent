@@ -24,6 +24,16 @@ describe("prime's native skill and command roots", () => {
     });
   });
 
+  it.each(["prime-agent.cmd", "prime-agent.exe"])("finds bundled skills beside %s", (launcher) => {
+    const home = tmp();
+    const bin = join(home, "bin");
+    const skills = join(home, "share", "prime-agent", "skills");
+    mkdirSync(bin);
+    mkdirSync(skills, { recursive: true });
+    writeFileSync(join(bin, launcher), "");
+    expect(resolvePrimeNativeRoots({ home, env: { PATH: bin } }).skills).toEqual([{ path: skills, origin: "user" }]);
+  });
+
   it("lists the project, ancestor (up to the git root), user and home skill dirs", () => {
     const home = tmp();
     const repo = join(tmp(), "repo");

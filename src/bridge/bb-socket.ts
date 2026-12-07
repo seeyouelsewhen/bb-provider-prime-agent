@@ -1,4 +1,5 @@
 // One JSON-lines Unix socket per bridge: the kernel's `bb` module sends {method, params} per connection and reads one reply; the connection stays open until the reply (an `ask_user` reply waits for the user).
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { rmSync } from "node:fs";
 import { createServer, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -153,19 +154,66 @@ async function dispatch(h: BbHandlers, raw: unknown, beforeTools?: () => Promise
 }
 
 /** `beforeTools` runs before a `tools` or `call` request is answered (a subagent waits there for bb to bind its thread). */
-export function serveBb(path: string, handlers: BbHandlers, beforeTools?: () => Promise<void>): NetServer {
-  rmSync(path, { force: true });
+export function serveBb(
+  path: string,
+  handlers: BbHandlers,
+  beforeTools?: () => Promise<void>,
+  ready?: (endpoint: string) => void,
+): NetServer {
+  const windows = process.platform === "win32";
+  const token = windows ? randomBytes(32).toString("hex") : undefined;
+  if (!windows) rmSync(path, { force: true });
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
+    socket.on("error", () => {});
+    if (windows && sockets.size >= 128) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => {});
+    let pending = true;
+    const deadline = windows ? setTimeout(() => socket.destroy(), 10_000) : undefined;
+    const finishRequest = () => {
+      if (!pending) return;
+      pending = false;
+      if (deadline) clearTimeout(deadline);
+    };
+    socket.on("close", finishRequest);
     let buffer = "";
+    let bytes = 0;
+    let authenticated = !windows;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
+      if (!pending) return;
+      if (!authenticated) {
+        const newline = chunk.indexOf("\n");
+        const prefix = newline < 0 ? chunk : chunk.slice(0, newline);
+        if (buffer.length + prefix.length > 64) {
+          socket.destroy();
+          return;
+        }
+        buffer += prefix;
+        if (newline < 0) return;
+        const actual = Buffer.from(buffer);
+        const expected = Buffer.from(token!);
+        buffer = "";
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+          socket.end(JSON.stringify({ error: "unauthorized" }) + "\n");
+          return;
+        }
+        authenticated = true;
+        chunk = chunk.slice(newline + 1);
+      }
+      bytes += Buffer.byteLength(chunk);
+      if (windows && bytes > 16 * 1024 * 1024) {
+        socket.destroy();
+        return;
+      }
       buffer += chunk;
       const newline = buffer.indexOf("\n");
       if (newline === -1) return;
+      finishRequest();
       const line = buffer.slice(0, newline);
       buffer = "";
       let raw: unknown;
@@ -181,11 +229,23 @@ export function serveBb(path: string, handlers: BbHandlers, beforeTools?: () => 
       );
     });
   });
-  server.on("close", () => {
+  const close = server.close.bind(server);
+  server.close = ((callback?: (err?: Error) => void) => {
+    const result = close(callback);
     for (const socket of sockets) socket.destroy();
-    rmSync(path, { force: true });
+    return result;
+  }) as typeof server.close;
+  server.on("close", () => {
+    if (!windows) rmSync(path, { force: true });
   });
-  server.listen(path);
+  if (windows) {
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address && typeof address !== "string") ready?.(`tcp:127.0.0.1:${address.port}:${token}`);
+    });
+  } else {
+    server.listen(path, () => ready?.(path));
+  }
   return server;
 }
 

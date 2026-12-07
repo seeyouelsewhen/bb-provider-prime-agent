@@ -13,3 +13,32 @@ jobs:
       - run: npm ci
       # typecheck, oxlint, ruff (the bb skill), oxfmt, and the tests, which include bundling app.tsx for the browser.
       - run: npm run check
+  windows-transport:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 22 }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - run: npm ci
+      - name: Install Prime Agent with its official Windows installer
+        shell: pwsh
+        run: |
+          $env:PRIME_AGENT_RUST_PREFIX = Join-Path $env:RUNNER_TEMP 'prime install with spaces'
+          $installer = Join-Path $env:RUNNER_TEMP 'prime-install.ps1'
+          Invoke-WebRequest https://app.primeintellect.ai/prime-agent/install.ps1 -OutFile $installer
+          & $installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PRIME_TEST_DAEMON_EXE=$(Join-Path $env:PRIME_AGENT_RUST_PREFIX 'share/prime-agent/prime-agent.exe')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install official bb headless distribution
+        shell: pwsh
+        run: |
+          $bbPrefix = Join-Path $env:RUNNER_TEMP 'bb-smoke'
+          npm install --prefix $bbPrefix --no-save bb-app@0.51.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "BB_SMOKE_PACKAGE=$(Join-Path $bbPrefix 'node_modules/bb-app')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Load the plugin in bb and register its provider
+        run: node scripts/windows-bb-smoke.mjs
+      # Native named pipe and authenticated TCP/Python bridge; other suites currently assume Unix.
+      - run: npx vitest run tests/bb-windows-transport.test.ts tests/bb-session-registry-windows-acl.test.ts tests/windows-native.test.ts tests/real-daemon.test.ts

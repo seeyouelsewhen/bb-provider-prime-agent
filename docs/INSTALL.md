@@ -2,19 +2,28 @@
 
 ## Requirements
 
-| You need       | Version                                                  | Check                   |
-| -------------- | -------------------------------------------------------- | ----------------------- |
-| macOS or Linux | any recent version, x86_64 or arm64                      | `uname -sm`             |
-| bb             | 0.51 or newer                                            | `bb --version`          |
-| Prime Agent    | 0.10.7 or newer                                          | `prime-agent --version` |
-| Node.js        | 22.19+, 24 or 26, only to run bb without the desktop app | `node -v`               |
+| You need    | Version                                                  | Check                     |
+| ----------- | -------------------------------------------------------- | ------------------------- |
+| OS          | macOS or Linux (x86_64 or arm64), or Windows (x64)       | `uname -sm` (macOS/Linux) |
+| bb          | 0.51 or newer                                            | `bb --version`            |
+| Prime Agent | 0.10.7 or newer                                          | `prime-agent --version`   |
+| Node.js     | 22.19+, 24 or 26, only to run bb without the desktop app | `node -v`                 |
 
 ## Install
 
 1. **Install Prime Agent, run it once, and sign in.**
 
+   On macOS or Linux:
+
    ```sh
    curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
+   prime-agent              # type /login, then /exit
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
    prime-agent              # type /login, then /exit
    ```
 
@@ -64,7 +73,8 @@ bb provider list                            # a row: prime  Prime Agent
 bb provider models prime                    # your Prime models
 ```
 
-`No models available` means Prime is not signed in: run `prime-agent` and type `/login`.
+On Windows, use `bb plugin list` without `grep`. `No models available` means Prime is not signed in: run
+`prime-agent` and type `/login`.
 
 ## Upgrade
 
@@ -85,7 +95,8 @@ rm -r ~/.agents/skills/bb           # the bb skill the plugin added
 ```
 
 Prime Agent and your sessions stay. To remove Prime Agent too, delete `~/.local/bin/prime-agent` and
-`~/.local/share/prime-agent`. Delete `~/.prime/agent` only if you also want to lose your sessions and sign-in.
+`~/.local/share/prime-agent`. On Windows, delete `$HOME\.local\bin\prime-agent.cmd`,
+`$HOME\.local\bin\prime-agent`, and `$HOME\.local\share\prime-agent` instead. Delete `~/.prime/agent` only if you also want to lose your sessions and sign-in.
 
 ## More options
 

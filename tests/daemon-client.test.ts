@@ -286,13 +286,32 @@ describe("DaemonClient", () => {
 });
 
 describe("socket discovery", () => {
-  it("an explicit PRIME_AGENT_DAEMON_SOCKET is the only candidate (no fallback to another daemon); without it the usual dirs are tried", async () => {
+  it("uses the Prime Windows pipe and maps explicit socket paths like pa-types", async () => {
     const { socketCandidates } = await import("../src/bridge/daemon-client.js");
-    vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "/tmp/mine.sock");
-    expect(socketCandidates()).toEqual(["/tmp/mine.sock"]);
-    vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "");
-    expect(socketCandidates().length).toBeGreaterThan(1);
-    expect(socketCandidates()).not.toContain("");
-    vi.unstubAllEnvs();
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "");
+      expect(socketCandidates()).toEqual(["\\\\.\\pipe\\prime-agent-daemon"]);
+      vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "\\\\server\\PIPE\\mine");
+      expect(socketCandidates()).toEqual(["\\\\server\\PIPE\\mine"]);
+      vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "C:\\Temp\\daemon.sock");
+      expect(socketCandidates()).toEqual(["\\\\.\\pipe\\prime-agent-explicit-23c4a64f9f5f3040"]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+    }
   });
+  it.skipIf(process.platform === "win32")(
+    "an explicit PRIME_AGENT_DAEMON_SOCKET is the only candidate (no fallback to another daemon); without it the usual dirs are tried",
+    async () => {
+      const { socketCandidates } = await import("../src/bridge/daemon-client.js");
+      vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "/tmp/mine.sock");
+      expect(socketCandidates()).toEqual(["/tmp/mine.sock"]);
+      vi.stubEnv("PRIME_AGENT_DAEMON_SOCKET", "");
+      expect(socketCandidates().length).toBeGreaterThan(1);
+      expect(socketCandidates()).not.toContain("");
+      vi.unstubAllEnvs();
+    },
+  );
 });

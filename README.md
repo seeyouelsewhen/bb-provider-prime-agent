@@ -13,8 +13,17 @@ https://github.com/user-attachments/assets/b710dacf-8f06-42e0-a3a0-fdbb6323553b
 
 1. Install Prime Agent, run it once and sign in:
 
+   On macOS or Linux:
+
    ```sh
    curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
+   prime-agent              # type /login, then /exit
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
    prime-agent              # type /login, then /exit
    ```
 
@@ -22,7 +31,7 @@ https://github.com/user-attachments/assets/b710dacf-8f06-42e0-a3a0-fdbb6323553b
 
 3. Start a new thread and choose **Prime Agent**.
 
-You need bb 0.51 or newer, Prime Agent 0.10.7 or newer, and macOS or Linux. Other ways to install, upgrade and remove
+You need bb 0.51 or newer, Prime Agent 0.10.7 or newer, and macOS, Linux or Windows (x64). Other ways to install, upgrade and remove
 the plugin are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## What you get

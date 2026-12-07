@@ -34,7 +34,8 @@ export function agentDir({ home, env }: RootsEnv): string {
 export function bundledSkillsDir({ home, env }: RootsEnv): string | undefined {
   const bins = [...(env.PATH ?? "").split(delimiter), join(home, ".local", "bin")];
   for (const bin of bins) {
-    if (!bin || !existsSync(join(bin, "prime-agent"))) continue;
+    if (!bin || !["prime-agent", "prime-agent.cmd", "prime-agent.exe"].some((name) => existsSync(join(bin, name))))
+      continue;
     const dir = normalize(join(bin, "..", "share", "prime-agent", "skills"));
     if (existsSync(dir)) return dir;
   }

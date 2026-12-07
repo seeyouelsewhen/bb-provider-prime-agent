@@ -25,8 +25,10 @@ const kernel = (id: string, method: string, params: object = {}): Promise<{ resu
   });
 
 const registry = vi.hoisted(() => new Map<string, { socket: string; threadId: string }>());
+const registration = vi.hoisted(() => ({ fail: false }));
 vi.mock("../src/bb-session-registry.js", () => ({
   registerBbSession: (id: string, entry: { socket: string; threadId: string }) => {
+    if (registration.fail) throw new Error("registry unavailable");
     registry.set(id, entry);
     return () => registry.delete(id);
   },
@@ -496,6 +498,31 @@ describe("bridge conformance", () => {
     expect((await bridge.request("thread/start", start("thr_failstart"))).result).toMatchObject({
       providerThreadId: SESSION,
     });
+  });
+
+  it("rolls back a failed resume tool registration without killing or forgetting the session", async () => {
+    const thread = "thr_resume_failure";
+    await bridge.request("thread/start", start(thread));
+    await bridge.request("thread/stop", {
+      threadId: thread,
+      providerThreadId: SESSION,
+      intent: "release",
+      activeTurnId: null,
+    });
+    fake.commands.length = 0;
+    registration.fail = true;
+    try {
+      const failed = await bridge.request("thread/resume", { ...start(thread), providerThreadId: SESSION });
+      expect(failed.error?.message).toContain("registry unavailable");
+      expect(types(fake)).toContain("detach");
+      expect(types(fake)).not.toContain("kill");
+      registration.fail = false;
+      expect(
+        (await bridge.request("thread/resume", { ...start(thread), providerThreadId: SESSION })).result,
+      ).toMatchObject({ providerThreadId: SESSION });
+    } finally {
+      registration.fail = false;
+    }
   });
 
   it("a model selector that is not the picker's JSON pair says what is expected", async () => {
@@ -1103,6 +1130,37 @@ describe("bridge conformance", () => {
     await bridge.request("model/list", { cwd: "/tmp" });
     expect(types(fake)).toEqual(["get_available_models", "get_state"]);
   });
+  it("cleans up a fork whose tool registration fails while preserving the source", async () => {
+    await bridge.request("thread/start", start("thr_fork_source"));
+    fake.commands.length = 0;
+    registration.fail = true;
+    try {
+      const failed = await bridge.request("thread/fork", {
+        ...start("thr_fork_failed"),
+        sourceProviderThreadId: SESSION,
+        sourceProviderCheckpointId: "75501e2b",
+      });
+      expect(failed.error?.message).toContain("registry unavailable");
+      expect(fake.commands.map((c) => c.command)).toContainEqual({ type: "kill", activeSessionId: FORKED });
+      expect(types(fake)).toContain("detach");
+      expect(
+        (await bridge.request("turn/start", turn("thr_fork_source", "creq_aaaaaaaaab", "still here"))).result,
+      ).toMatchObject({ threadId: "thr_fork_source" });
+      registration.fail = false;
+      expect(
+        (
+          await bridge.request("thread/fork", {
+            ...start("thr_fork_failed"),
+            sourceProviderThreadId: SESSION,
+            sourceProviderCheckpointId: "75501e2b",
+          })
+        ).result,
+      ).toMatchObject({ providerThreadId: FORKED });
+    } finally {
+      registration.fail = false;
+    }
+  });
+
   it("thread/fork copies the source onto a worker, forks the copy at the checkpoint, claims the forked session and removes the copy", async () => {
     await bridge.request("thread/start", start("thr_src"));
     fake.commands.length = 0;

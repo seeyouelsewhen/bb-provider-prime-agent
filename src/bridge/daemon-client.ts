@@ -2,7 +2,7 @@
 import { existsSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 export class DaemonError extends Error {
   constructor(
@@ -84,14 +84,30 @@ interface Pending {
 }
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/**
- * An explicit PRIME_AGENT_DAEMON_SOCKET is the only candidate: a missing socket must fail, not fall back to another daemon (which would
- * run the user's threads there). Without it, auto-discover: the Rust build's dir, the generic dir, /tmp fallback (pa-daemon platform/paths.rs).
- */
+function windowsPipeName(path: string): string {
+  if (/^\\\\[^\\/]+[\\/]pipe[\\/]/i.test(path)) return path;
+  // Match pa-types' pipe_name: preserve the spelling of a relative path after
+  // prefixing the current directory, then hash its ASCII-lowercased UTF-8 bytes.
+  const absolute =
+    /^[A-Za-z]:/.test(path) || /^[\\/]{2}/.test(path)
+      ? path
+      : /^[\\/]/.test(path)
+        ? `${win32.parse(process.cwd()).root.slice(0, -1)}${path}`
+        : `${process.cwd()}\\${path}`;
+  const normalized = absolute.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of Buffer.from(normalized, "utf8")) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return `\\\\.\\pipe\\prime-agent-explicit-${hash.toString(16).padStart(16, "0")}`;
+}
+
+/** An explicit endpoint is the only candidate; otherwise use Prime's platform defaults. */
 export function socketCandidates(): string[] {
-  const uid = userInfo().uid;
   const env = process.env.PRIME_AGENT_DAEMON_SOCKET;
+  if (process.platform === "win32") return [env ? windowsPipeName(env) : "\\\\.\\pipe\\prime-agent-daemon"];
   if (env) return [env];
+  const uid = userInfo().uid;
   return [
     join(tmpdir(), `prime-agent-rust-${uid}`, "daemon.sock"),
     join(tmpdir(), `prime-agent-${uid}`, "daemon.sock"),
@@ -99,7 +115,9 @@ export function socketCandidates(): string[] {
   ];
 }
 function defaultSocketPath(): string {
-  return socketCandidates().find((p) => existsSync(p)) ?? socketCandidates()[0]!;
+  const candidates = socketCandidates();
+  if (process.platform === "win32") return candidates[0]!;
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
 }
 
 /** One connection at a time. After the daemon drops the socket, requests wait for the next connection (hello re-run, listeners kept) and onReconnect fires. */

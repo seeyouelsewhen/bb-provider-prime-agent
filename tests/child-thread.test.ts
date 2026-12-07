@@ -19,8 +19,10 @@ import {
 import type { DaemonClient, SessionEvent } from "../src/bridge/daemon-client.js";
 
 const registry = vi.hoisted(() => new Map<string, { socket: string; threadId: string }>());
+const registration = vi.hoisted(() => ({ fail: false }));
 vi.mock("../src/bb-session-registry.js", () => ({
   registerBbSession: (id: string, entry: { socket: string; threadId: string }) => {
+    if (registration.fail) throw new Error("registry unavailable");
     registry.set(id, entry);
     return () => registry.get(id) === entry && registry.delete(id);
   },
@@ -147,6 +149,32 @@ const turn = (thread: string, id: string, text: string) =>
   }) as never;
 
 describe("child thread", () => {
+  it.each(["unix", "windows"])("rolls back a %s transport registration failure and permits retry", async (platform) => {
+    const { bridge, commands } = fakeBridge("running");
+    await releaseChildThreads(bridge);
+    const unsubscribe = vi.fn();
+    vi.spyOn(bridge.daemon, "onSessionEvent").mockReturnValue(unsubscribe);
+    const frameUnsubscribe = vi.fn();
+    vi.spyOn(bridge.daemon, "onFrame").mockReturnValue(frameUnsubscribe);
+    const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+    if (platform === "windows") Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      registration.fail = true;
+      await expect(attachChildThread(bridge, start(`thr_failure_${platform}`))).rejects.toThrow("registry unavailable");
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(frameUnsubscribe).toHaveBeenCalledOnce();
+      expect(commands).toContainEqual({ type: "detach", activeSessionId: "act1" });
+      expect(hasChildThread("sub-1")).toBe(false);
+      registration.fail = false;
+      await expect(attachChildThread(bridge, start(`thr_failure_${platform}`))).resolves.toMatchObject({
+        providerThreadId: CHILD,
+      });
+    } finally {
+      registration.fail = false;
+      await releaseChildThreads(bridge);
+      Object.defineProperty(process, "platform", original);
+    }
+  });
   it("attaches by the marker, answers the durable id as a non-restorable identity and binds the first turn to the replayed transcript", async () => {
     const { bridge, commands, notices, deltas } = fakeBridge("running");
     await expect(attachChildThread(bridge, start("thr_a"))).resolves.toEqual({
