@@ -2,6 +2,10 @@
 
 All notable changes to this plugin. Versions follow `version` in `package.json`.
 
+## [0.2.23] - 2026-12-07
+
+- Ask Prime to refresh its model catalog when bb requests the model list.
+
 ## [0.2.22] - 2026-12-07
 
 - Fix Windows daemon discovery, Prime executable detection, and bb tool transport.
