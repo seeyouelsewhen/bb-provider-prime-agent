@@ -1192,10 +1192,18 @@ describe("bridge conformance", () => {
     expect(result.result.models.length).toBeGreaterThan(0);
     const refresh = fake.commands.find((c) => c.command.type === "get_model_catalog")!;
     expect(refresh).toBeDefined();
-    fake.push({ id: refresh.id, type: "response", command: "get_model_catalog", success: false, error: "refresh failed" });
-    await vi.waitFor(() => expect(vi.mocked(process.stderr.write)).toHaveBeenCalledWith(
-      expect.stringContaining("catalog refresh trigger failed"),
-    ));
+    fake.push({
+      id: refresh.id,
+      type: "response",
+      command: "get_model_catalog",
+      success: false,
+      error: "refresh failed",
+    });
+    await vi.waitFor(() =>
+      expect(vi.mocked(process.stderr.write)).toHaveBeenCalledWith(
+        expect.stringContaining("catalog refresh trigger failed"),
+      ),
+    );
   });
 
   it("cleans up a fork whose tool registration fails while preserving the source", async () => {
