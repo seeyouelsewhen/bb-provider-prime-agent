@@ -15,5 +15,5 @@ The plugin connects to Prime Agent already running on the host. Prime keeps its 
 ## Requirements
 
 - [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) 0.10.7 or newer on the host. Run `prime-agent` once and type `/login`.
-- macOS or Linux.
+- macOS, Linux or Windows (x64).
 - Unofficial: not made or endorsed by Prime Intellect or the bb team.
